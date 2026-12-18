@@ -1,1171 +1,2013 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import JSZip from 'jszip'
+import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import L from 'leaflet'
+import 'leaflet/dist/leaflet.css'
 import './App.css'
-import './layer-fix.css'
-import './heading.css'
+import { Icon } from './components/Icon.jsx'
+import { Dialog } from './components/Dialog.jsx'
+import {
+  angleDelta, bearingDegrees, distanceMeters, formatBearing, formatClock, formatDistance, formatDuration,
+  formatLatLon, formatSpeed, isValidCoords, parseCoordinate, parseCoordinatePair, pathLengthMeters, roundCoords,
+} from './lib/geo.js'
+import {
+  MARKER_TYPES, SHARE_LINK_LIMIT, buildShareLink, clearShareHash, countNavigation, describeCounts, downloadBackup,
+  finishTrip, hasShareHash, keepStorage, markerTypeMeta, mergeNavigation, onStoredChange, preloadZipSupport, readBackup,
+  readShareHash, readStored, sanitizeNavigation, uid, writeStored,
+} from './lib/data.js'
+import { CHART_STYLES, createNoaaLayer, createSatelliteLayer, destinationIcon, markerIcon, textLabel, vesselIcon } from './lib/chart.js'
 
-const DEMO_POSITION = [27.6448, -82.5691]
-const uid = () => `${Date.now()}-${Math.random().toString(16).slice(2)}`
-const read = (key, fallback) => { try { return JSON.parse(localStorage.getItem(`helm:${key}`)) ?? fallback } catch { return fallback } }
-const store = (key, value) => localStorage.setItem(`helm:${key}`, JSON.stringify(value))
-const SHARED_MAP_URL = 'https://hi-art01.github.io/nav-app/'
+const DEFAULT_VIEW = { center: [27.6448, -82.5691], zoom: 13 }
+const MOBILE_QUERY = '(max-width: 768px)'
+const MIN_TRACK_STEP_M = 4 // GPS jitter below this isn't recorded as travel
+const MAX_TRACK_ACCURACY_M = 75 // fixes worse than this don't go into the track
+const ARRIVAL_RADIUS_M = 60
+const RECENT_TRIPS_SHOWN = 3
+const RESUME_WINDOW_MS = 6 * 60 * 60 * 1000 // interrupted trips older than this are just closed
+const tripDateFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+const dayFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' })
+const timeOfDayFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })
 
-function toBase64Url(base64) {
-  return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+const TRACK_COLOR = '#46dcb9'
+const TRACK_COLOR_MUTED = '#7fb0ff'
+const ROUTE_COLOR = '#f5b45c'
+const ROUTE_COLOR_SELECTED = '#ffe08a'
+const CASING_COLOR = '#03171a'
+
+function geoErrorMessage(error) {
+  switch (error?.code) {
+    case 1: return 'Location access is blocked. Allow it in your browser settings, then try again.'
+    case 2: return 'No GPS signal right now. Try again with a clear view of the sky.'
+    case 3: return 'GPS took too long to answer. Try again.'
+    default: return 'Couldn’t find your position. Try again.'
+  }
 }
 
-function fromBase64Url(value) {
-  return value.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((value.length + 3) % 4)
+function useMediaQuery(query) {
+  const subscribe = useCallback((onChange) => {
+    const list = window.matchMedia(query)
+    list.addEventListener('change', onChange)
+    return () => list.removeEventListener('change', onChange)
+  }, [query])
+  return useSyncExternalStore(subscribe, () => window.matchMedia(query).matches)
 }
 
-async function encodeShareData(data) {
-  const zip = new JSZip()
-  zip.file('helm-share.json', JSON.stringify(data))
-  return `z${toBase64Url(await zip.generateAsync({ type: 'base64', compression: 'DEFLATE', compressionOptions: { level: 9 } }))}`
+const plural = (count, one, many = `${one}s`) => `${count} ${count === 1 ? one : many}`
+
+// ── Small presentational pieces ─────────────────────────────────────────────
+
+// `onAdd` puts an Add button in the header on desktop. In the phone sheet the
+// header stays a clean accordion row and the button sits under the list instead.
+// An empty section shows its own Add button, so neither appears until there's a list.
+function PanelSection({ id, title, count, onAdd, addLabel, collapsible, open, onToggle, children }) {
+  const headingId = `${id}-heading`
+  return (
+    <section className={`panel-section${collapsible ? ' is-collapsible' : ''}${open ? ' is-open' : ''}`} aria-labelledby={headingId}>
+      <div className="section-head">
+        <h2 className="section-title" id={collapsible ? undefined : headingId}>
+          {collapsible ? (
+            <button id={headingId} type="button" className="section-toggle" aria-expanded={open} onClick={onToggle}>
+              <span>{title}</span>{' '}
+              {count != null && <span className="count">{count}</span>}
+              <Icon name="chevronDown" size={18} className="chev" />
+            </button>
+          ) : (
+            <>
+              <span>{title}</span>{' '}
+              {count != null && <span className="count">{count}</span>}
+            </>
+          )}
+        </h2>
+        {onAdd && !collapsible && count > 0 && (
+          <button type="button" className="btn btn-quiet btn-sm" onClick={onAdd}>
+            <Icon name="plus" size={16} />Add<span className="sr-only"> {addLabel}</span>
+          </button>
+        )}
+      </div>
+      {(!collapsible || open) && (
+        <div className="section-body">
+          {children}
+          {onAdd && collapsible && count > 0 && (
+            <button type="button" className="btn btn-quiet btn-sm section-add" onClick={onAdd}>
+              <Icon name="plus" size={16} />Add {addLabel}
+            </button>
+          )}
+        </div>
+      )}
+    </section>
+  )
 }
 
-async function readSharedData() {
-  const value = window.location.hash.match(/^#share=([\w-]+)$/)?.[1]
-  if (!value) return null
-  try {
-    if (value.startsWith('z')) {
-      const zip = await JSZip.loadAsync(fromBase64Url(value.slice(1)), { base64: true })
-      const dataFile = zip.file('helm-share.json')
-      if (!dataFile) return null
-      return JSON.parse(await dataFile.async('string'))
-    }
-    // Read share links made by the earlier version of the app as well.
-    const percentEncoded = Array.from(atob(fromBase64Url(value)), (char) => `%${char.charCodeAt(0).toString(16).padStart(2, '0')}`).join('')
-    return JSON.parse(decodeURIComponent(percentEncoded))
-  } catch { return null }
+function Segmented({ name, label, options, value, onChange, disabled = false, size }) {
+  return (
+    <fieldset className={`segmented${size ? ` segmented-${size}` : ''}`} disabled={disabled}>
+      <legend className="sr-only">{label}</legend>
+      {options.map((option) => (
+        <label key={option.value} className="segment">
+          <input type="radio" name={name} value={option.value} checked={value === option.value} onChange={() => onChange(option.value)} />
+          <span>{option.label}</span>
+        </label>
+      ))}
+    </fieldset>
+  )
 }
 
-/** ArcGIS Maritime Chart Service expects display_params query parameter. */
-function noaaExportDisplayParams(units) {
-  const displayDepthUnits = units === 'meters' ? 1 : 2
-  return JSON.stringify({
-    ECDISParameters: {
-      DynamicParameters: {
-        Parameter: [{ name: 'DisplayDepthUnits', value: displayDepthUnits }]
-      }
-    }
-  })
+function TypeBadge({ type, size = 32 }) {
+  const meta = markerTypeMeta(type)
+  return <span className={`type-badge type-${meta.key}`} style={{ width: size, height: size }}><Icon name={meta.icon} size={Math.round(size * 0.55)} strokeWidth={2} /></span>
 }
 
-function boatIcon(hdg) {
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 28 28" style="transform:rotate(${hdg}deg);transform-origin:14px 14px;display:block;overflow:visible"><polygon points="14,2 23,26 14,20 5,26" fill="#e7fffb" stroke="#001a17" stroke-width="1.5"/></svg>`
-}
+// ── Navigator ───────────────────────────────────────────────────────────────
 
 function Navigator() {
+  const isMobile = useMediaQuery(MOBILE_QUERY)
+  const touch = useMediaQuery('(pointer: coarse)')
+  const tapWord = touch ? 'Tap' : 'Click'
+
+  const [initial] = useState(() => sanitizeNavigation({
+    markers: readStored('markers', []),
+    destinations: readStored('destinations', []),
+    trips: readStored('trips', []),
+    markerRoutes: readStored('markerRoutes', []),
+  }))
+  const [markers, setMarkers] = useState(initial.markers)
+  const [destinations, setDestinations] = useState(initial.destinations)
+  const [trips, setTrips] = useState(initial.trips)
+  const [markerRoutes, setMarkerRoutes] = useState(initial.markerRoutes)
+  const [activeDestinationId, setActiveDestinationId] = useState(() => {
+    const id = readStored('activeDestination', null)
+    return initial.destinations.some((destination) => destination.id === id) ? id : null
+  })
+  const [mapStyle, setMapStyle] = useState(() => {
+    const style = readStored('mapStyle', 'satellite')
+    return CHART_STYLES.some((item) => item.id === style) ? style : 'satellite'
+  })
+  const [depthUnits, setDepthUnits] = useState(() => readStored('noaaDepthUnits', 'feet') === 'meters' ? 'meters' : 'feet')
+  const [lastBackupAt, setLastBackupAt] = useState(() => {
+    const time = readStored('lastBackupAt', null)
+    return Number.isFinite(time) ? time : null
+  })
+
+  const [fix, setFix] = useState(null) // { coords, accuracy, speed, manual, time }
+  const [heading, setHeading] = useState(0)
+  // Heading without the 0/360 wrap, so CSS transitions turn the short way past north.
+  const [mapTurn, setMapTurn] = useState(0)
+  const [course, setCourse] = useState(null)
+  const [tracking, setTracking] = useState(false)
+  const [activeTripId, setActiveTripId] = useState(null)
+  const [acquiring, setAcquiring] = useState(false)
+  const [locating, setLocating] = useState(false)
+  const [followVessel, setFollowVessel] = useState(true)
+  const [followHeading, setFollowHeading] = useState(false)
+  const [now, setNow] = useState(() => Date.now())
+
+  const [picking, setPicking] = useState(null) // 'draft' | 'position' | null
+  const [draft, setDraft] = useState(null)
+  const [pointDialogOpen, setPointDialogOpen] = useState(false)
+  const [selectedMarkerId, setSelectedMarkerId] = useState(null)
+  const [selectedRouteId, setSelectedRouteId] = useState(null)
+  const [routeBuilder, setRouteBuilder] = useState(null) // { markerIds }
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [openSection, setOpenSection] = useState('destinations')
+  const [layersOpen, setLayersOpen] = useState(false)
+  const [depthPanelOpen, setDepthPanelOpen] = useState(false)
+  const [markerFilter, setMarkerFilter] = useState('')
+  const [toast, setToast] = useState(null)
+  const [pendingImport, setPendingImport] = useState(null)
+  const [shareLink, setShareLink] = useState(null) // { url, summary, note } when the copy dialog is open
+  const [sharing, setSharing] = useState(false)
+  const [showAllTrips, setShowAllTrips] = useState(false)
+  const [mapReady, setMapReady] = useState(false)
+
+  const mapAreaRef = useRef(null)
+  const attributionSlot = useRef(null)
   const mapNode = useRef(null)
   const map = useRef(null)
-  const tileLayers = useRef([])
-  const modeRef = useRef(null)
-  const adjustingPositionRef = useRef(false)
-  const userMarker = useRef(null)
-  const accuracyCircle = useRef(null)
-  const layers = useRef([])
-  const watch = useRef(null)
+  const groups = useRef(null)
+  const vessel = useRef(null)
+  const watchId = useRef(null)
+  const locateSession = useRef(null)
   const wakeLock = useRef(null)
-  const trackingRef = useRef(false)
-  const activeDestinationRef = useRef(null)
+  const fileInput = useRef(null)
+  const layersRef = useRef(null)
+  const toastTimer = useRef(null)
+  const toastRef = useRef(null) // the toast on screen, for folding repeated deletes
+  const lastFixRef = useRef(null)
   const headingRef = useRef(0)
   const hasHeadingRef = useRef(false)
-  const _lastHeadingEventRef = useRef(0)
-  const followHeadingRef = useRef(false)
-  const gpsHeadingRef = useRef(false)
-  const lastTravelPointRef = useRef(null)
-  const fileInputRef = useRef(null)
-  const relocatingMarkerRef = useRef(false)
-  const markerPlacementRef = useRef(null)
-  const routeBuilderRef = useRef(null)
+  const vesselTurnRef = useRef(0)
+  const gpsLostRef = useRef(false)
+  const arrivedRef = useRef(null)
+  const storageWarnedRef = useRef(false)
+  const fromOtherTab = useRef({}) // values just read from another tab's save, so not saved back
+  const live = useRef({})
 
-  const [markers, setMarkers] = useState(() => read('markers', []))
-  const [destinations, setDestinations] = useState(() => read('destinations', []))
-  const [trips, setTrips] = useState(() => read('trips', []))
-  const [markerRoutes, setMarkerRoutes] = useState(() => read('markerRoutes', []))
-  const [position, setPosition] = useState(DEMO_POSITION)
-  const [accuracy, setAccuracy] = useState(null)
-  const [tracking, setTracking] = useState(false)
-  const [depth, setDepth] = useState('')
-  const [mode, setMode] = useState(null)
-  const [adjustingPosition, setAdjustingPosition] = useState(false)
-  const [activeDestination, setActiveDestination] = useState(null)
-  const [notice, setNotice] = useState('Ready to navigate')
-  const [heading, setHeading] = useState(0)
-  const [followHeading, setFollowHeading] = useState(false)
-  const [showDepthChart, setShowDepthChart] = useState(false)
-  const [mapStyle, setMapStyle] = useState('satellite')
-  const [noaaDepthUnits, setNoaaDepthUnits] = useState(() => read('noaaDepthUnits', 'meters'))
-  const [encRefresh, setEncRefresh] = useState(0)
-  const [mapReady, setMapReady] = useState(false)
-  const [draft, setDraft] = useState({ name: '', type: 'Fish spot', coords: null })
-  const [editingMarker, setEditingMarker] = useState(null)
-  const [relocatingMarker, setRelocatingMarker] = useState(false)
-  const [acquiringGPS, setAcquiringGPS] = useState(false)
-  const [destDropdownOpen, setDestDropdownOpen] = useState(false)
-  const [markerDropdownOpen, setMarkerDropdownOpen] = useState(false)
-  const [markerPlacement, setMarkerPlacement] = useState(null)
-  const [selectedMarker, setSelectedMarker] = useState(null)
-  const [routeBuilder, setRouteBuilder] = useState(null)
-  const [selectedMarkerRoute, setSelectedMarkerRoute] = useState(null)
-  const [shareUrl, setShareUrl] = useState(null)
+  const activeDestination = destinations.find((destination) => destination.id === activeDestinationId) || null
+  const activeTrip = trips.find((trip) => trip.id === activeTripId) || null
+  const selectedMarker = markers.find((marker) => marker.id === selectedMarkerId) || null
+  const selectedRoute = markerRoutes.find((route) => route.id === selectedRouteId) || null
+  const markerById = useMemo(() => new Map(markers.map((marker) => [marker.id, marker])), [markers])
+  const rotationActive = followHeading && !picking
+  // Off course-up, park on the nearest full turn so the chart unwinds the short way.
+  const mapRotation = rotationActive ? mapTurn : Math.round(mapTurn / 360) * 360
 
-  const destDropdownRef = useRef(null)
-  const markerDropdownRef = useRef(null)
+  // ── Feedback ──────────────────────────────────────────────────────────────
 
-  useEffect(() => { modeRef.current = mode }, [mode])
-
-  // Click outside listener for dropdowns
-  useEffect(() => {
-    function handleClickOutside(event) {
-      if (destDropdownRef.current && !destDropdownRef.current.contains(event.target)) {
-        setDestDropdownOpen(false)
-      }
-      if (markerDropdownRef.current && !markerDropdownRef.current.contains(event.target)) {
-        setMarkerDropdownOpen(false)
-      }
+  const notify = useCallback((message, { tone = 'info', action = null, duration } = {}) => {
+    clearTimeout(toastTimer.current)
+    const previous = toastRef.current
+    let text = message
+    let finalAction = action
+    // A second delete while Undo is still showing folds both into one Undo. After
+    // a delete the next row's delete button slides under the finger, so a double
+    // tap shouldn't cost the first item. Newest is restored first so positions hold.
+    if (action?.undo && previous?.action?.undo) {
+      const count = (previous.action.count || 1) + 1
+      finalAction = { ...action, count, run: () => { action.run(); previous.action.run() } }
+      text = `Deleted ${count} items`
     }
-    document.addEventListener('mousedown', handleClickOutside)
-    return () => document.removeEventListener('mousedown', handleClickOutside)
+    const id = `${Date.now()}-${Math.random()}`
+    const next = { id, message: text, tone, action: finalAction }
+    toastRef.current = next
+    setToast(next)
+    toastTimer.current = setTimeout(() => {
+      if (toastRef.current?.id === id) toastRef.current = null
+      setToast((current) => current?.id === id ? null : current)
+    }, duration ?? (finalAction?.undo ? 10000 : finalAction || tone === 'error' ? 7000 : 4000))
   }, [])
-  useEffect(() => { adjustingPositionRef.current = adjustingPosition }, [adjustingPosition])
-  useEffect(() => { trackingRef.current = tracking }, [tracking])
-  useEffect(() => { activeDestinationRef.current = activeDestination }, [activeDestination])
-  useEffect(() => { followHeadingRef.current = followHeading; if (!followHeading) gpsHeadingRef.current = false }, [followHeading])
-  useEffect(() => { relocatingMarkerRef.current = relocatingMarker }, [relocatingMarker])
-  useEffect(() => { markerPlacementRef.current = markerPlacement }, [markerPlacement])
-  useEffect(() => { routeBuilderRef.current = routeBuilder }, [routeBuilder])
-
-  useEffect(() => {
-    if (!tracking) return undefined
-    const keepScreenAwake = async () => {
-      if (!('wakeLock' in navigator)) return
-      try { wakeLock.current = await navigator.wakeLock.request('screen') } catch { /* device/browser may deny wake lock */ }
-    }
-    const onVisibility = () => { if (document.visibilityState === 'visible') keepScreenAwake() }
-    keepScreenAwake()
-    document.addEventListener('visibilitychange', onVisibility)
-    return () => { document.removeEventListener('visibilitychange', onVisibility); wakeLock.current?.release(); wakeLock.current = null }
-  }, [tracking])
-
-  useEffect(() => { store('markers', markers) }, [markers])
-  useEffect(() => { store('destinations', destinations) }, [destinations])
-  useEffect(() => { store('trips', trips) }, [trips])
-  useEffect(() => { store('markerRoutes', markerRoutes) }, [markerRoutes])
-
-  useEffect(() => {
-    let cancelled = false
-    readSharedData().then((shared) => {
-      if (cancelled || !shared || !Array.isArray(shared.markers) || !Array.isArray(shared.destinations) || !Array.isArray(shared.trips)) return
-      setMarkers(shared.markers)
-      setDestinations(shared.destinations)
-      setTrips(shared.trips)
-      setMarkerRoutes(Array.isArray(shared.markerRoutes) ? shared.markerRoutes : [])
-      setNotice('Shared navigation loaded')
-    })
-    return () => { cancelled = true }
-  }, [])
-
-  useEffect(() => {
-    const setup = () => {
-      const L = window.L
-      // zoomControl:false — we render our own buttons outside the rotating map div
-      map.current = L.map(mapNode.current, { zoomControl: false }).setView(DEMO_POSITION, 13)
-      const routesPane = map.current.createPane('routesPane')
-      routesPane.style.zIndex = 650
-      const satelliteLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19, attribution: 'Tiles © Esri' }).addTo(map.current)
-      tileLayers.current = [satelliteLayer]
-      map.current.on('click', (event) => {
-        if (adjustingPositionRef.current) {
-          const coords = { latitude: event.latlng.lat, longitude: event.latlng.lng, accuracy: 0 }
-          updatePosition(coords)
-          setAdjustingPosition(false)
-          setNotice('Position adjusted manually')
-          return
-        }
-        if (relocatingMarkerRef.current) {
-          setEditingMarker((prev) => prev ? { ...prev, coords: [event.latlng.lat, event.latlng.lng] } : prev)
-          relocatingMarkerRef.current = false
-          setRelocatingMarker(false)
-          setNotice('New location selected — save to confirm')
-          return
-        }
-        if (markerPlacementRef.current === 'map') {
-          setDraft((current) => ({ ...current, coords: [event.latlng.lat, event.latlng.lng] }))
-          markerPlacementRef.current = null
-          setMarkerPlacement(null)
-          setMode('marker')
-          setNotice('Location selected — save the marker to confirm')
-          return
-        }
-        if (!modeRef.current) return
-        setDraft((current) => ({ ...current, coords: [event.latlng.lat, event.latlng.lng] }))
-      })
-      setMapReady(true)
-    }
-    if (window.L) setup()
-    else document.getElementById('leaflet-js').addEventListener('load', setup, { once: true })
-    return () => { if (map.current) map.current.remove() }
-  }, [])
-
-  useEffect(() => {
-    if (!map.current || !window.L) return
-    const L = window.L
-    console.log('Rebuilding map layers — mapStyle:', mapStyle, 'noaaDepthUnits:', noaaDepthUnits, 'encRefresh:', encRefresh)
-    tileLayers.current.forEach((layer) => layer.remove())
-    const satellite = mapStyle === 'satellite'
-    const encChart = mapStyle === 'enc'
-    if (satellite) {
-      tileLayers.current = [L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19, attribution: 'Tiles © Esri' }).addTo(map.current)]
-    } else if (mapStyle === 'nautical') {
-      // Use NOAA NOAAChartDisplay export for the nautical depth chart so unit switching works.
-      const ChartLayer = L.GridLayer.extend({
-        createTile: function (coords, done) {
-          const tile = document.createElement('img')
-          tile.alt = ''
-          tile.setAttribute('role', 'presentation')
-          const size = this.getTileSize()
-          const mapRef = this._map
-          const nw = mapRef.unproject(coords.scaleBy(size), coords.z)
-          const se = mapRef.unproject(coords.add([1, 1]).scaleBy(size), coords.z)
-          const nw3857 = mapRef.options.crs.project(nw)
-          const se3857 = mapRef.options.crs.project(se)
-          const params = new URLSearchParams({
-            bbox: `${nw3857.x},${se3857.y},${se3857.x},${nw3857.y}`,
-            bboxSR: '3857', imageSR: '3857', size: `${size.x},${size.y}`,
-            format: 'png32', transparent: 'false', layers: 'show:2', f: 'image',
-            display_params: noaaExportDisplayParams(noaaDepthUnits),
-            cacheBust: Date.now()
-          })
-          tile.onload = () => done(null, tile)
-          tile.onerror = () => done(new Error('NOAA sounding export failed'), tile)
-          tile.src = `https://gis.charttools.noaa.gov/arcgis/rest/services/MCS/NOAAChartDisplay/MapServer/exts/MaritimeChartService/MapServer/export?${params}`
-          return tile
-        }
-      })
-      const chartLayer = new ChartLayer({ tileSize: 256, maxZoom: 19, attribution: 'NOAA Office of Coast Survey' }).addTo(map.current)
-      chartLayer.on('tileerror', () => setNotice('NOAA depth soundings are temporarily unavailable'))
-      tileLayers.current = [chartLayer]
-    } else if (encChart) {
-      // NOAA ENC official chart symbology. Use dynamic NOAAChartDisplay export.
-      const EncLayer = L.GridLayer.extend({
-        createTile: function (coords, done) {
-          const tile = document.createElement('img')
-          tile.alt = ''
-          tile.setAttribute('role', 'presentation')
-          const size = this.getTileSize()
-          const mapRef = this._map
-          const nw = mapRef.unproject(coords.scaleBy(size), coords.z)
-          const se = mapRef.unproject(coords.add([1, 1]).scaleBy(size), coords.z)
-          const nw3857 = mapRef.options.crs.project(nw)
-          const se3857 = mapRef.options.crs.project(se)
-          const queryObj = {
-            bbox: `${nw3857.x},${se3857.y},${se3857.x},${nw3857.y}`,
-            bboxSR: '3857', imageSR: '3857', size: `${size.x},${size.y}`,
-            format: 'png32', transparent: 'false', layers: 'show:0,1,2,3,4,5,6,7', f: 'image',
-            display_params: noaaExportDisplayParams(noaaDepthUnits),
-            cacheBust: Date.now()
-          }
-          const params = new URLSearchParams(queryObj)
-          const fullUrl = `https://gis.charttools.noaa.gov/arcgis/rest/services/MCS/NOAAChartDisplay/MapServer/exts/MaritimeChartService/MapServer/export?${params.toString()}`
-          tile.onload = () => done(null, tile)
-          tile.onerror = () => done(new Error('NOAA ENC export failed'), tile)
-          console.log('NOAA ENC export URL', params.toString(), 'units', noaaDepthUnits)
-          tile.src = fullUrl
-          return tile
-        }
-      })
-      const enc = new EncLayer({ tileSize: 256, maxZoom: 19, attribution: 'NOAA ENC Online · Office of Coast Survey' }).addTo(map.current)
-      enc.on('tileerror', () => setNotice('NOAA ENC chart export is temporarily unavailable'))
-      tileLayers.current = [enc]
-    } else {
-      // NOAA's Maritime Chart Service depth layer renders actual numeric soundings.
-      const ChartLayer = L.GridLayer.extend({
-        createTile: function (coords, done) {
-          const tile = document.createElement('img')
-          tile.alt = ''
-          tile.setAttribute('role', 'presentation')
-          const size = this.getTileSize()
-          const mapRef = this._map
-          const nw = mapRef.unproject(coords.scaleBy(size), coords.z)
-          const se = mapRef.unproject(coords.add([1, 1]).scaleBy(size), coords.z)
-          const nw3857 = mapRef.options.crs.project(nw)
-          const se3857 = mapRef.options.crs.project(se)
-          const params = new URLSearchParams({
-            bbox: `${nw3857.x},${se3857.y},${se3857.x},${nw3857.y}`,
-            bboxSR: '3857', imageSR: '3857', size: `${size.x},${size.y}`,
-            format: 'png32', transparent: 'false', layers: 'show:2', f: 'image',
-            display_params: noaaExportDisplayParams(noaaDepthUnits),
-            cacheBust: Date.now()
-          })
-          tile.onload = () => done(null, tile)
-          tile.onerror = () => done(new Error('NOAA sounding export failed'), tile)
-          tile.src = `https://gis.charttools.noaa.gov/arcgis/rest/services/MCS/NOAAChartDisplay/MapServer/exts/MaritimeChartService/MapServer/export?${params}`
-          return tile
-        }
-      })
-      const chartLayer = new ChartLayer({ tileSize: 256, maxZoom: 19, attribution: 'NOAA Office of Coast Survey' }).addTo(map.current)
-      chartLayer.on('tileerror', () => setNotice('NOAA depth soundings are temporarily unavailable'))
-      tileLayers.current = [chartLayer]
-    }
-    const chartGridLayer = tileLayers.current[0]
-    if (chartGridLayer && typeof chartGridLayer.redraw === 'function' && !satellite) {
-      chartGridLayer.redraw()
-    }
-    setNotice(satellite ? 'Satellite imagery enabled' : mapStyle === 'enc' ? `NOAA ENC chart (${noaaDepthUnits === 'meters' ? 'meters' : 'feet'}) enabled — official navigational chart symbology` : `NOAA chart (${noaaDepthUnits === 'meters' ? 'meters' : 'feet'}) enabled — zoom in for numeric depth soundings`)
-
-    // Ensure Leaflet updates for the actual container size and requests all tiles.
-    // This addresses partial/half-page tile rendering when the map container dimensions change or transforms are applied.
-    if (map.current) {
-      // Slight delay lets DOM layout settle after react renders
-      setTimeout(() => {
-        try {
-          map.current.invalidateSize()
-          tileLayers.current.forEach((layer) => { if (layer && typeof layer.redraw === 'function') layer.redraw() })
-        } catch (e) { /* ignore */ }
-      }, 120)
-    }
-  }, [mapStyle, noaaDepthUnits, encRefresh])
-
-  const selectedTrip = useMemo(() => activeDestination ? trips.find((trip) => trip.destinationId === activeDestination) : null, [trips, activeDestination])
-
-  useEffect(() => {
-    if (!map.current || !window.L) return
-    const L = window.L
-    layers.current.forEach((layer) => layer.remove())
-    layers.current = []
-    markers.forEach((marker) => {
-      const emoji = marker.type === 'Lobster pot' ? '⚓' : marker.type === 'Hazard' ? '⚠️' : marker.type === 'Anchor point' ? '⚓' : '🐟'
-      const icon = L.divIcon({ className: 'map-pin', html: `<span>${emoji}</span>` })
-      const markerLayer = L.marker(marker.coords, { icon }).bindPopup(`<b>${marker.name}</b><br>${marker.type}${marker.depth ? `<br>${marker.depth} ft` : ''}`).addTo(map.current)
-      markerLayer.on('click', () => {
-        const builder = routeBuilderRef.current
-        if (builder) {
-          if (!builder.markerIds.includes(marker.id)) {
-            const next = { ...builder, markerIds: [...builder.markerIds, marker.id], points: [...builder.points, marker.coords] }
-            setRouteBuilder(next)
-            routeBuilderRef.current = next
-            setNotice(`${marker.name} added to route`)
-          }
-        } else {
-          setSelectedMarker(marker)
-        }
-      })
-      layers.current.push(markerLayer)
-    })
-    destinations.forEach((destination) => {
-      const icon = L.divIcon({ className: 'destination-pin', html: '◆' })
-      layers.current.push(L.marker(destination.coords, { icon }).bindTooltip(destination.name).addTo(map.current))
-    })
-    const visibleTrips = activeDestination ? trips.filter((trip) => trip.destinationId === activeDestination) : trips
-    visibleTrips.forEach((trip) => {
-      if (trip.points.length) {
-        const points = trip.points.length > 1 ? trip.points : [trip.points[0], trip.points[0]]
-        layers.current.push(L.polyline(points, { pane: 'routesPane', color: activeDestination ? '#37d4b4' : '#79a8ff', weight: activeDestination ? 6 : 4, opacity: activeDestination ? .95 : .85, lineCap: 'round', lineJoin: 'round' }).addTo(map.current))
-      }
-    })
-    markerRoutes.forEach((route) => {
-      if (route.points?.length > 1) {
-        const selected = selectedMarkerRoute?.id === route.id
-        const routeLayer = L.polyline(route.points, { pane: 'routesPane', color: selected ? '#ffe08a' : '#f3a45d', weight: selected ? 7 : 5, opacity: .95, dashArray: '8 8', lineCap: 'round', lineJoin: 'round' }).addTo(map.current)
-        routeLayer.on('click', () => setSelectedMarkerRoute(route))
-        layers.current.push(routeLayer)
-      }
-    })
-    if (routeBuilder?.points?.length > 1) layers.current.push(L.polyline(routeBuilder.points, { pane: 'routesPane', color: '#ffe08a', weight: 5, opacity: .95, dashArray: '5 7', lineCap: 'round', lineJoin: 'round' }).addTo(map.current))
-  }, [markers, destinations, trips, markerRoutes, activeDestination, routeBuilder, selectedMarkerRoute, mapReady])
-
-  // Update boat SVG icon whenever heading changes
-  useEffect(() => {
-    if (!userMarker.current || !window.L) return
-    userMarker.current.setIcon(window.L.divIcon({ className: 'boat-pin', html: boatIcon(heading), iconSize: [28, 28], iconAnchor: [14, 14] }))
-  }, [heading])
-
-  function updatePosition(coords) {
-    const next = [coords.latitude, coords.longitude]
-    setPosition(next)
-    if (Number.isFinite(coords.accuracy)) setAccuracy(coords.accuracy)
-
-    // Always compute course heading from GPS so the boat arrow rotates in ALL modes (north-up + follow)
-    if (trackingRef.current) {
-      const previous = lastTravelPointRef.current
-      let course = Number.isFinite(coords.heading) && coords.heading >= 0 && (coords.speed == null || coords.speed > 0.5) ? coords.heading : null
-      if (course == null && previous) {
-        const lat1 = previous.latitude * Math.PI / 180; const lat2 = coords.latitude * Math.PI / 180
-        const dLon = (coords.longitude - previous.longitude) * Math.PI / 180
-        const y = Math.sin(dLon) * Math.cos(lat2); const x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon)
-        const moved = Math.hypot(coords.latitude - previous.latitude, (coords.longitude - previous.longitude) * Math.cos(lat2)) * 111320
-        if (moved >= 3) course = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360
-      }
-      if (course != null) {
-        const delta = ((course - headingRef.current + 540) % 360) - 180
-        if (!hasHeadingRef.current) { headingRef.current = course; hasHeadingRef.current = true }
-        else if (Math.abs(delta) > 1) headingRef.current = (headingRef.current + delta * 0.12 + 360) % 360
-        setHeading(headingRef.current)
-      }
-      lastTravelPointRef.current = { latitude: coords.latitude, longitude: coords.longitude }
-    }
-
-    if (map.current && window.L) {
-      if (!userMarker.current) {
-        userMarker.current = window.L.marker(next, {
-          icon: window.L.divIcon({ className: 'boat-pin', html: boatIcon(headingRef.current), iconSize: [28, 28], iconAnchor: [14, 14] })
-        }).addTo(map.current)
-      } else {
-        userMarker.current.setLatLng(next)
-      }
-      if (!accuracyCircle.current) accuracyCircle.current = window.L.circle(next, { radius: coords.accuracy || 10, color: '#58e1c4', weight: 1, fillColor: '#58e1c4', fillOpacity: 0.12 }).addTo(map.current)
-      else accuracyCircle.current.setLatLng(next).setRadius(coords.accuracy || 10)
-      map.current.panTo(next)
-    }
-    if (trackingRef.current && activeDestinationRef.current) {
-      setTrips((previous) => previous.map((trip) => trip.destinationId === activeDestinationRef.current ? { ...trip, points: [...trip.points, next] } : trip))
-    }
+  const dismissToast = () => {
+    clearTimeout(toastTimer.current)
+    toastRef.current = null
+    setToast(null)
   }
+  useEffect(() => () => clearTimeout(toastTimer.current), [])
 
-  function toggleTracking() {
-    if (tracking) {
-      navigator.geolocation?.clearWatch(watch.current)
-      watch.current = null
-      trackingRef.current = false
-      lastTravelPointRef.current = null
-      setTracking(false); setNotice('Track saved on this device')
+  // ── Persistence ───────────────────────────────────────────────────────────
+
+  const persist = useCallback((key, value) => {
+    if (fromOtherTab.current[key] === value) return
+    if (writeStored(key, value) || storageWarnedRef.current) return
+    storageWarnedRef.current = true
+    notify('This device’s storage is full. Save a backup so nothing is lost.', { tone: 'error' })
+  }, [notify])
+  // With Helm open in two tabs, each would save its own copy over the other's.
+  // Taking the other tab's save keeps both in step, so nothing gets lost.
+  useEffect(() => onStoredChange((key) => {
+    const setter = { markers: setMarkers, destinations: setDestinations, trips: setTrips, markerRoutes: setMarkerRoutes }[key]
+    if (!setter) return
+    const value = sanitizeNavigation({ [key]: readStored(key, []) })[key]
+    fromOtherTab.current[key] = value
+    setter(value)
+  }), [])
+  useEffect(() => { persist('markers', markers) }, [markers, persist])
+  useEffect(() => { persist('destinations', destinations) }, [destinations, persist])
+  useEffect(() => { persist('trips', trips) }, [trips, persist])
+  useEffect(() => { persist('markerRoutes', markerRoutes) }, [markerRoutes, persist])
+  useEffect(() => { persist('activeDestination', activeDestinationId) }, [activeDestinationId, persist])
+  useEffect(() => { persist('mapStyle', mapStyle) }, [mapStyle, persist])
+  useEffect(() => { persist('noaaDepthUnits', depthUnits) }, [depthUnits, persist])
+
+  // ── Map setup ─────────────────────────────────────────────────────────────
+
+  useEffect(() => {
+    const saved = readStored('view', null)
+    const view = saved && isValidCoords(saved.center) && Number.isFinite(saved.zoom) ? saved : DEFAULT_VIEW
+    const leafletMap = L.map(mapNode.current, { zoomControl: false, zoomSnap: 0.5, wheelPxPerZoomLevel: 90 }).setView(view.center, view.zoom)
+    leafletMap.attributionControl.setPrefix('<a href="https://leafletjs.com" target="_blank" rel="noreferrer">Leaflet</a>')
+    // Credits live outside the chart element, so course-up rotation (which
+    // enlarges and turns that element) never carries them off-screen.
+    const attribution = leafletMap.attributionControl.getContainer()
+    attributionSlot.current?.appendChild(attribution)
+    leafletMap.createPane('routesPane').style.zIndex = 450
+    map.current = leafletMap
+    groups.current = {
+      trips: L.layerGroup().addTo(leafletMap),
+      routes: L.layerGroup().addTo(leafletMap),
+      course: L.layerGroup().addTo(leafletMap),
+      destinations: L.layerGroup().addTo(leafletMap),
+      markers: L.layerGroup().addTo(leafletMap),
+      vessel: L.layerGroup().addTo(leafletMap),
+    }
+    leafletMap.on('click', (event) => live.current.onMapClick?.([event.latlng.lat, event.latlng.lng]))
+    leafletMap.on('dragstart', () => live.current.onUserPan?.())
+    leafletMap.on('moveend', () => {
+      const center = leafletMap.getCenter()
+      writeStored('view', { center: [center.lat, center.lng], zoom: leafletMap.getZoom() })
+    })
+    const syncLabels = () => leafletMap.getContainer().classList.toggle('show-labels', leafletMap.getZoom() >= 14)
+    leafletMap.on('zoomend', syncLabels)
+    syncLabels()
+    setMapReady(true)
+    return () => {
+      leafletMap.remove()
+      attribution.remove()
+      map.current = null
+      groups.current = null
+      vessel.current = null
+    }
+  }, [])
+
+  // Base chart: satellite imagery or a NOAA chart in the chosen sounding units.
+  useEffect(() => {
+    const leafletMap = map.current
+    if (!leafletMap) return undefined
+    const layer = mapStyle === 'satellite'
+      ? createSatelliteLayer({ onError: () => notify('Satellite imagery isn’t loading. Check your connection.', { tone: 'error' }) })
+      : createNoaaLayer({ style: mapStyle, units: depthUnits, onError: () => notify('NOAA charts aren’t responding. Try again, or switch to Satellite.', { tone: 'error' }) })
+    layer.addTo(leafletMap)
+    layer.bringToBack()
+    return () => { layer.remove() }
+  }, [mapStyle, depthUnits, notify])
+
+  // Course-up: the chart element grows to the container's diagonal so rotating
+  // it never exposes empty corners, then turns opposite to the heading.
+  useEffect(() => {
+    const area = mapAreaRef.current
+    const node = mapNode.current
+    if (!area || !node) return undefined
+    const apply = () => {
+      if (rotationActive) {
+        const width = area.clientWidth
+        const height = area.clientHeight
+        const diagonal = Math.ceil(Math.hypot(width, height))
+        Object.assign(node.style, { width: `${diagonal}px`, height: `${diagonal}px`, left: `${Math.round((width - diagonal) / 2)}px`, top: `${Math.round((height - diagonal) / 2)}px`, right: 'auto', bottom: 'auto' })
+      } else {
+        Object.assign(node.style, { width: '', height: '', left: '', top: '', right: '', bottom: '' })
+      }
+      map.current?.invalidateSize({ animate: false })
+    }
+    apply()
+    const observer = new ResizeObserver(apply)
+    observer.observe(area)
+    return () => observer.disconnect()
+  }, [rotationActive])
+
+  // ── Map layers ────────────────────────────────────────────────────────────
+
+  useEffect(() => {
+    const group = groups.current?.markers
+    if (!group) return
+    group.clearLayers()
+    const inRoute = new Set(routeBuilder?.markerIds || [])
+    markers.forEach((marker) => {
+      const selected = marker.id === selectedMarkerId
+      const layer = L.marker(marker.coords, {
+        icon: markerIcon(marker.type, { selected, inRoute: inRoute.has(marker.id) }),
+        title: `${marker.name} (${marker.type})`,
+        keyboard: true,
+        riseOnHover: true,
+        zIndexOffset: selected ? 600 : 0,
+      })
+      layer.bindTooltip(textLabel(marker.name), { permanent: true, direction: 'right', offset: [16, 0], className: 'pin-label', interactive: false })
+      layer.on('click', () => live.current.onMarkerClick?.(marker.id))
+      group.addLayer(layer)
+    })
+  }, [markers, selectedMarkerId, routeBuilder, mapReady])
+
+  useEffect(() => {
+    const group = groups.current?.destinations
+    if (!group) return
+    group.clearLayers()
+    destinations.forEach((destination) => {
+      const active = destination.id === activeDestinationId
+      const layer = L.marker(destination.coords, {
+        icon: destinationIcon({ active }),
+        title: `${destination.name} (destination)`,
+        keyboard: true,
+        zIndexOffset: active ? 800 : 200,
+      })
+      layer.bindTooltip(textLabel(destination.name), { permanent: true, direction: 'right', offset: [16, 0], className: `pin-label pin-label-destination${active ? ' is-active' : ''}`, interactive: false })
+      layer.on('click', () => live.current.onDestinationClick?.(destination.id))
+      group.addLayer(layer)
+    })
+  }, [destinations, activeDestinationId, mapReady])
+
+  useEffect(() => {
+    const group = groups.current?.trips
+    if (!group) return
+    group.clearLayers()
+    const visible = activeDestinationId ? trips.filter((trip) => trip.destinationId === activeDestinationId) : trips
+    visible.forEach((trip) => {
+      if (trip.points.length < 2) return
+      const emphasized = Boolean(activeDestinationId)
+      group.addLayer(L.polyline(trip.points, { pane: 'routesPane', color: CASING_COLOR, weight: emphasized ? 9 : 7, opacity: 0.45, lineCap: 'round', lineJoin: 'round', interactive: false }))
+      group.addLayer(L.polyline(trip.points, { pane: 'routesPane', color: emphasized ? TRACK_COLOR : TRACK_COLOR_MUTED, weight: emphasized ? 5 : 3.5, opacity: trip.id === activeTripId ? 1 : 0.9, lineCap: 'round', lineJoin: 'round', interactive: false }))
+    })
+  }, [trips, activeDestinationId, activeTripId, mapReady])
+
+  useEffect(() => {
+    const group = groups.current?.routes
+    if (!group) return
+    group.clearLayers()
+    markerRoutes.forEach((route) => {
+      const selected = route.id === selectedRouteId
+      group.addLayer(L.polyline(route.points, { pane: 'routesPane', color: CASING_COLOR, weight: selected ? 11 : 8, opacity: 0.45, lineCap: 'round', lineJoin: 'round', interactive: false }))
+      const line = L.polyline(route.points, { pane: 'routesPane', color: selected ? ROUTE_COLOR_SELECTED : ROUTE_COLOR, weight: selected ? 6 : 4, opacity: 0.95, dashArray: '10 8', lineCap: 'round', lineJoin: 'round', bubblingMouseEvents: false })
+      line.on('click', () => live.current.onRouteClick?.(route.id))
+      group.addLayer(line)
+    })
+    const draftPoints = (routeBuilder?.markerIds || []).map((id) => markerById.get(id)?.coords).filter(Boolean)
+    if (draftPoints.length > 1) {
+      group.addLayer(L.polyline(draftPoints, { pane: 'routesPane', color: ROUTE_COLOR_SELECTED, weight: 4, opacity: 0.95, dashArray: '4 8', lineCap: 'round', interactive: false }))
+    }
+  }, [markerRoutes, selectedRouteId, routeBuilder, markerById, mapReady])
+
+  // Course line from the boat to the destination.
+  useEffect(() => {
+    const group = groups.current?.course
+    if (!group) return
+    group.clearLayers()
+    if (!fix || !activeDestination) return
+    const points = [fix.coords, activeDestination.coords]
+    group.addLayer(L.polyline(points, { pane: 'routesPane', color: CASING_COLOR, weight: 5, opacity: 0.5, interactive: false }))
+    group.addLayer(L.polyline(points, { pane: 'routesPane', color: '#f2fbf9', weight: 2, opacity: 0.95, dashArray: '2 8', lineCap: 'round', interactive: false }))
+  }, [fix, activeDestination, mapReady])
+
+  useEffect(() => {
+    const group = groups.current?.vessel
+    if (!group) return
+    if (!fix) {
+      group.clearLayers()
+      vessel.current = null
       return
     }
-    if (!activeDestination) { setNotice('Choose a destination before starting a trip'); return }
-    if (!navigator.geolocation) {
-      setNotice('GPS is not supported by this browser')
-      return
+    const radius = fix.manual ? 0 : Math.max(fix.accuracy || 0, 3)
+    if (!vessel.current) {
+      const circle = L.circle(fix.coords, { radius, color: '#58e1c4', weight: 1, fillColor: '#58e1c4', fillOpacity: 0.12, interactive: false })
+      const boat = L.marker(fix.coords, { icon: vesselIcon(headingRef.current), interactive: false, keyboard: false, zIndexOffset: 1000 })
+      vesselTurnRef.current = headingRef.current
+      group.addLayer(circle)
+      group.addLayer(boat)
+      vessel.current = { boat, circle }
+    } else {
+      vessel.current.boat.setLatLng(fix.coords)
+      vessel.current.circle.setLatLng(fix.coords).setRadius(radius)
+    }
+  }, [fix, mapReady])
+
+  useEffect(() => {
+    const svg = vessel.current?.boat.getElement()?.querySelector('svg')
+    if (!svg) return
+    vesselTurnRef.current += angleDelta(vesselTurnRef.current, heading)
+    svg.style.transform = `rotate(${vesselTurnRef.current}deg)`
+  }, [heading, fix])
+
+  // Only follow the heading while course-up is on, so the parked turn stays put.
+  useEffect(() => {
+    if (rotationActive) setMapTurn((current) => current + angleDelta(current, heading))
+  }, [heading, rotationActive])
+
+  // ── GPS ───────────────────────────────────────────────────────────────────
+
+  function applyPosition(position, { manual = false, recenter = 'pan' } = {}) {
+    const { latitude, longitude, accuracy, speed, heading: gpsHeading } = position.coords
+    const coords = [latitude, longitude]
+    if (!isValidCoords(coords)) return
+    const time = position.timestamp || Date.now()
+    const previous = manual ? null : lastFixRef.current
+    const moved = previous ? distanceMeters(previous.coords, coords) : 0
+    const seconds = previous ? (time - previous.time) / 1000 : 0
+
+    let sog = !manual && Number.isFinite(speed) && speed >= 0 ? speed : null
+    if (sog == null && previous && seconds >= 1) sog = moved / seconds
+
+    let cog = !manual && Number.isFinite(gpsHeading) && gpsHeading >= 0 && (sog ?? 0) > 0.5 ? gpsHeading : null
+    if (cog == null && previous && moved >= 3) cog = bearingDegrees(previous.coords, coords)
+    if (cog != null) {
+      if (!hasHeadingRef.current) {
+        headingRef.current = cog
+        hasHeadingRef.current = true
+      } else {
+        const delta = angleDelta(headingRef.current, cog)
+        if (Math.abs(delta) > 1) headingRef.current = (headingRef.current + delta * 0.35 + 360) % 360
+      }
+      setHeading(headingRef.current)
+      setCourse(cog)
+    } else if (sog != null && sog < 0.25) {
+      setCourse(null)
     }
 
-    setAcquiringGPS(true)
-    setNotice('Obtaining GPS lock before starting trip…')
+    lastFixRef.current = manual ? null : { coords, time }
+    setFix({ coords, accuracy: manual ? 0 : (Number.isFinite(accuracy) ? accuracy : null), speed: sog, manual, time })
 
-    navigator.geolocation.getCurrentPosition(
-      (p) => {
-        setAcquiringGPS(false)
-        const next = [p.coords.latitude, p.coords.longitude]
+    const leafletMap = map.current
+    if (leafletMap && live.current.followVessel) {
+      if (recenter === 'fly') leafletMap.flyTo(coords, Math.max(leafletMap.getZoom(), 15), { duration: 1.2 })
+      else leafletMap.panTo(coords, { animate: true, duration: 0.6 })
+    }
 
-        setPosition(next)
-        if (Number.isFinite(p.coords.accuracy)) setAccuracy(p.coords.accuracy)
-
-        if (map.current && window.L) {
-          if (!userMarker.current) {
-            userMarker.current = window.L.marker(next, {
-              icon: window.L.divIcon({ className: 'boat-pin', html: boatIcon(headingRef.current), iconSize: [28, 28], iconAnchor: [14, 14] })
-            }).addTo(map.current)
-          } else {
-            userMarker.current.setLatLng(next)
-          }
-          if (!accuracyCircle.current) {
-            accuracyCircle.current = window.L.circle(next, { radius: p.coords.accuracy || 10, color: '#58e1c4', weight: 1, fillColor: '#58e1c4', fillOpacity: 0.12 }).addTo(map.current)
-          } else {
-            accuracyCircle.current.setLatLng(next).setRadius(p.coords.accuracy || 10)
-          }
-          map.current.flyTo(next, 15, { animate: true, duration: 1.5 })
-        }
-
-        lastTravelPointRef.current = { latitude: p.coords.latitude, longitude: p.coords.longitude }
-        setTrips((old) => old.some((trip) => trip.destinationId === activeDestination) ? old : [...old, { id: uid(), destinationId: activeDestination, points: [next, next], createdAt: Date.now() }])
-
-        trackingRef.current = true
-        setTracking(true)
-        setNotice('Recording your route — screen will stay awake')
-
-        watch.current = navigator.geolocation.watchPosition(
-          (watchP) => updatePosition(watchP.coords),
-          () => setNotice('GPS unavailable — using last known position'),
-          { enableHighAccuracy: true, maximumAge: 0, timeout: 3000 }
-        )
-      },
-      (_err) => {
-        setAcquiringGPS(false)
-        setNotice('GPS signal required to start trip')
-      },
-      { enableHighAccuracy: true, timeout: 10000 }
-    )
+    const tripId = live.current.activeTripId
+    if (live.current.tracking && tripId && !manual && !(accuracy > MAX_TRACK_ACCURACY_M)) {
+      setTrips((list) => {
+        const index = list.findIndex((trip) => trip.id === tripId)
+        if (index < 0) return list
+        const trip = list[index]
+        const last = trip.points.at(-1)
+        if (last && distanceMeters(last, coords) < MIN_TRACK_STEP_M) return list
+        const next = list.slice()
+        // updatedAt lets an interrupted trip be resumed and still show a duration.
+        next[index] = { ...trip, points: [...trip.points, roundCoords(coords)], updatedAt: time }
+        return next
+      })
+    }
   }
 
   function locate() {
-    if (!navigator.geolocation) { setNotice('GPS is not supported by this browser'); return }
-    setNotice('Improving GPS fix… hold still for a few seconds')
-    let best = null
-    const finish = () => {
-      if (watchId !== null) navigator.geolocation.clearWatch(watchId)
-      if (best) setNotice(`GPS fix ±${Math.round(best.accuracy || 0)} m`)
-      else setNotice('Location unavailable — showing demo waters')
+    if (fix && (tracking || locateSession.current)) {
+      setFollowVessel(true)
+      live.current.followVessel = true
+      map.current?.flyTo(fix.coords, Math.max(map.current.getZoom(), 14), { duration: 0.8 })
+      return
     }
-    const watchId = navigator.geolocation.watchPosition((p) => {
-      if (!best || (p.coords.accuracy || Infinity) < (best.coords.accuracy || Infinity)) {
-        best = p
-        updatePosition(p.coords)
-        if (p.coords.accuracy && p.coords.accuracy <= 5) finish()
+    if (!navigator.geolocation) {
+      notify('This browser can’t read GPS.', { tone: 'error' })
+      return
+    }
+    if (locateSession.current) return
+    setLocating(true)
+    setFollowVessel(true)
+    live.current.followVessel = true
+    let best = null
+    let lastError = null
+    let first = true
+    const finish = () => {
+      const session = locateSession.current
+      if (!session) return
+      navigator.geolocation.clearWatch(session.watch)
+      clearTimeout(session.timer)
+      locateSession.current = null
+      setLocating(false)
+      if (best) notify(`Position found · ±${Math.round(best.coords.accuracy || 0)} m`)
+      else notify(geoErrorMessage(lastError), { tone: 'error' })
+    }
+    const watch = navigator.geolocation.watchPosition((position) => {
+      if (!best || (position.coords.accuracy || Infinity) < (best.coords.accuracy || Infinity)) {
+        best = position
+        live.current.applyPosition(position, { recenter: first ? 'fly' : 'pan' })
+        first = false
       }
-    }, () => setNotice('Location permission denied — showing demo waters'), { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 })
-    setTimeout(finish, 8000)
+      if (position.coords.accuracy && position.coords.accuracy <= 10) finish()
+    }, (error) => {
+      lastError = error
+      if (error.code === 1) finish()
+    }, { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 })
+    locateSession.current = { watch, timer: setTimeout(finish, 9000) }
   }
 
-  function togglePositionAdjustment() {
-    setAdjustingPosition((current) => {
-      const next = !current
-      setNotice(next ? 'Tap the map to place your vessel precisely' : 'Position adjustment cancelled')
+  function startTrip() {
+    if (!activeDestination) {
+      // The button reads "Choose destination" here, so go straight to it.
+      if (!destinations.length) {
+        openNewPoint('destination')
+      } else {
+        notify('Pick one of your destinations. Trips are saved to where you’re headed.')
+        showSection('destinations')
+      }
+      return
+    }
+    beginRecording(activeDestination)
+  }
+
+  // Picks a trip back up after a reload or after the phone closed the tab.
+  function resumeTrip(tripId) {
+    const trip = trips.find((item) => item.id === tripId)
+    if (!trip || trip.endedAt || live.current.tracking) return
+    const destination = destinations.find((item) => item.id === trip.destinationId)
+    if (!destination) {
+      notify('That trip’s destination was deleted, so it can’t be resumed.', { tone: 'error' })
+      return
+    }
+    beginRecording(destination, trip.id)
+  }
+
+  function beginRecording(destination, resumeId = null) {
+    if (!navigator.geolocation) {
+      notify('This browser can’t read GPS, so trips can’t be recorded.', { tone: 'error' })
+      return
+    }
+    if (live.current.tracking) return
+    setAcquiring(true)
+    navigator.geolocation.getCurrentPosition((position) => {
+      setAcquiring(false)
+      if (live.current.tracking) return
+      let tripId = resumeId
+      if (!tripId) {
+        const trip = { id: uid(), destinationId: destination.id, points: [roundCoords([position.coords.latitude, position.coords.longitude])], createdAt: Date.now() }
+        setTrips((list) => [...list, trip])
+        tripId = trip.id
+      }
+      setActiveDestinationId(destination.id)
+      Object.assign(live.current, { activeTripId: tripId, tracking: true, followVessel: true })
+      setActiveTripId(tripId)
+      setTracking(true)
+      setFollowVessel(true)
+      arrivedRef.current = null
+      gpsLostRef.current = false
+      live.current.applyPosition(position, { recenter: 'fly' })
+      watchId.current = navigator.geolocation.watchPosition((next) => {
+        if (gpsLostRef.current) {
+          gpsLostRef.current = false
+          notify('GPS signal is back. Recording again.')
+        }
+        live.current.applyPosition(next)
+      }, (error) => {
+        if (gpsLostRef.current) return
+        gpsLostRef.current = true
+        notify(error.code === 1 ? 'Location access was turned off. The trip can’t record.' : 'GPS signal lost. Recording resumes when it returns.', { tone: 'error' })
+      }, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 })
+      notify(resumeId ? `Recording your trip to ${destination.name} again.` : `Recording your trip to ${destination.name}. The screen will stay on.`)
+    }, (error) => {
+      setAcquiring(false)
+      notify(geoErrorMessage(error), { tone: 'error' })
+    }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 5000 })
+  }
+
+  function stopTrip() {
+    if (watchId.current != null) navigator.geolocation?.clearWatch(watchId.current)
+    watchId.current = null
+    const trip = trips.find((item) => item.id === activeTripId)
+    Object.assign(live.current, { tracking: false, activeTripId: null })
+    setTracking(false)
+    setActiveTripId(null)
+    if (!trip || trip.points.length < 2) {
+      setTrips((list) => list.filter((item) => item.id !== activeTripId))
+      notify('Trip ended. No movement was recorded, so nothing was saved.')
+      return
+    }
+    setTrips((list) => list.map((item) => item.id === trip.id ? finishTrip(item) : item))
+    keepStorage()
+    notify(`Trip saved · ${formatDistance(pathLengthMeters(trip.points))}`)
+  }
+
+  // On launch, a trip with no end time was cut off mid-recording. Offer to
+  // resume a recent one; close out older ones at their last recorded point.
+  useEffect(() => {
+    const now = Date.now()
+    const lastSeen = (trip) => trip.updatedAt
+    // Only this version writes updatedAt, so older trips (no end time either) are left alone.
+    const open = trips.filter((trip) => !trip.endedAt && trip.updatedAt)
+    if (!open.length) return
+    const recent = open.filter((trip) => now - lastSeen(trip) < RESUME_WINDOW_MS).sort((a, b) => lastSeen(b) - lastSeen(a))[0]
+    const stale = open.filter((trip) => trip !== recent).map((trip) => trip.id)
+    if (stale.length) setTrips((list) => list.map((trip) => stale.includes(trip.id) ? finishTrip(trip, lastSeen(trip)) : trip))
+    const destination = recent && destinations.find((item) => item.id === recent.destinationId)
+    if (!destination) return
+    notify(`Your trip to ${destination.name} stopped recording when the app closed.`, {
+      action: { label: 'Resume', icon: 'play', run: () => live.current.resumeTrip?.(recent.id) },
+      duration: 20000,
+    })
+    // Launch-only check; later changes to trips are the app's own doing.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  useEffect(() => () => {
+    if (watchId.current != null) navigator.geolocation?.clearWatch(watchId.current)
+    if (locateSession.current) {
+      navigator.geolocation?.clearWatch(locateSession.current.watch)
+      clearTimeout(locateSession.current.timer)
+    }
+  }, [])
+
+  // Keep the screen awake while recording.
+  useEffect(() => {
+    if (!tracking) return undefined
+    const request = async () => {
+      if (!('wakeLock' in navigator)) return
+      try { wakeLock.current = await navigator.wakeLock.request('screen') } catch { /* the browser may refuse */ }
+    }
+    const onVisibility = () => { if (document.visibilityState === 'visible') request() }
+    request()
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      wakeLock.current?.release().catch(() => {})
+      wakeLock.current = null
+    }
+  }, [tracking])
+
+  // Trip clock.
+  useEffect(() => {
+    if (!tracking) return undefined
+    setNow(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [tracking])
+
+  // ── Navigation readout ────────────────────────────────────────────────────
+
+  // GPS is only watched during a trip or a locate. Outside those the fix is a
+  // last-known position, so speed and ETA would be stale and are hidden.
+  const gpsLive = tracking || locating
+  const nav = useMemo(() => {
+    if (!activeDestination || !fix) return null
+    const distance = distanceMeters(fix.coords, activeDestination.coords)
+    const bearing = bearingDegrees(fix.coords, activeDestination.coords)
+    const speed = gpsLive ? fix.speed : null
+    let eta = null
+    if (Number.isFinite(speed) && speed > 0.25) {
+      const madeGood = course != null ? speed * Math.cos((course - bearing) * Math.PI / 180) : speed
+      if (madeGood > 0.25) eta = distance / madeGood
+    }
+    return { distance, bearing, speed, eta }
+  }, [activeDestination, fix, course, gpsLive])
+
+  useEffect(() => {
+    if (!tracking || !nav || !activeDestination || nav.distance > ARRIVAL_RADIUS_M || arrivedRef.current === activeTripId) return
+    arrivedRef.current = activeTripId
+    notify(`You’ve arrived at ${activeDestination.name}. End the trip to save it.`)
+  }, [tracking, nav, activeDestination, activeTripId, notify])
+
+  // Number and unit are split so the unit can be set smaller, like an instrument.
+  const withUnit = (text) => {
+    const space = text.lastIndexOf(' ')
+    return space > 0 ? { value: text.slice(0, space), unit: text.slice(space + 1) } : { value: text, unit: '' }
+  }
+  const readout = [
+    { label: 'Distance', ...(nav ? withUnit(formatDistance(nav.distance)) : { value: '—' }) },
+    { label: 'Bearing', ...(nav ? { value: formatBearing(nav.bearing), unit: 'T' } : { value: '—' }) },
+    { label: 'Speed', ...(nav && Number.isFinite(nav.speed) ? withUnit(formatSpeed(nav.speed)) : { value: '—' }) },
+    { label: 'ETA', value: nav?.eta != null ? formatDuration(nav.eta) : '—' },
+  ]
+  const readoutValue = (item) => <>{item.value}{item.unit && <span className="unit"> {item.unit}</span>}</>
+
+  const destinationTrips = useMemo(() => activeDestinationId
+    ? trips.filter((trip) => trip.destinationId === activeDestinationId).sort((a, b) => b.createdAt - a.createdAt)
+    : [], [trips, activeDestinationId])
+  const loggedMeters = useMemo(() => destinationTrips.reduce((total, trip) => total + pathLengthMeters(trip.points), 0), [destinationTrips])
+
+  // ── Destinations ──────────────────────────────────────────────────────────
+
+  function frameDestination(destination) {
+    const leafletMap = map.current
+    if (!leafletMap) return
+    if (fix && distanceMeters(fix.coords, destination.coords) > 30) {
+      leafletMap.flyToBounds(L.latLngBounds([fix.coords, destination.coords]), { padding: [80, 80], maxZoom: 15, duration: 1 })
+    } else {
+      leafletMap.flyTo(destination.coords, Math.max(leafletMap.getZoom(), 14), { duration: 1 })
+    }
+  }
+
+  // Brings a just-saved spot into view if it landed off-screen (typed coordinates).
+  function revealOnChart(coords) {
+    const leafletMap = map.current
+    if (!leafletMap || leafletMap.getBounds().pad(-0.1).contains(coords)) return
+    setFollowVessel(false)
+    live.current.followVessel = false
+    leafletMap.flyTo(coords, Math.max(leafletMap.getZoom(), 14), { duration: 0.9 })
+  }
+
+  function selectDestination(id) {
+    const destination = destinations.find((item) => item.id === id)
+    if (!destination) return
+    if (tracking && id !== activeDestinationId) {
+      notify('End the current trip before switching destinations.')
+      return
+    }
+    setActiveDestinationId(id)
+    setMenuOpen(false)
+    setFollowVessel(false)
+    live.current.followVessel = false
+    frameDestination(destination)
+  }
+
+  function clearDestination() {
+    if (tracking) {
+      notify('End the current trip before clearing the destination.')
+      return
+    }
+    setActiveDestinationId(null)
+  }
+
+  function deleteDestination(id) {
+    const index = destinations.findIndex((item) => item.id === id)
+    const destination = destinations[index]
+    if (!destination) return
+    if (tracking && id === activeDestinationId) {
+      notify('End the current trip before deleting its destination.')
+      return
+    }
+    const removedTrips = trips.filter((trip) => trip.destinationId === id)
+    const wasActive = id === activeDestinationId
+    setDestinations((list) => list.filter((item) => item.id !== id))
+    setTrips((list) => list.filter((trip) => trip.destinationId !== id))
+    if (wasActive) setActiveDestinationId(null)
+    notify(`Deleted ${destination.name}${removedTrips.length ? ` and ${plural(removedTrips.length, 'trip')}` : ''}`, {
+      action: {
+        label: 'Undo',
+        undo: true,
+        run: () => {
+          setDestinations((list) => list.some((item) => item.id === id) ? list : list.toSpliced(Math.min(index, list.length), 0, destination))
+          setTrips((list) => [...list, ...removedTrips.filter((trip) => !list.some((item) => item.id === trip.id))])
+          if (wasActive) setActiveDestinationId(id)
+        },
+      },
+    })
+  }
+
+  function deleteTrip(id) {
+    if (id === activeTripId) {
+      notify('End the trip before deleting it.')
+      return
+    }
+    const trip = trips.find((item) => item.id === id)
+    if (!trip) return
+    setTrips((list) => list.filter((item) => item.id !== id))
+    notify('Trip deleted', { action: { label: 'Undo', undo: true, run: () => setTrips((list) => list.some((item) => item.id === id) ? list : [...list, trip]) } })
+  }
+
+  // ── Markers and routes ────────────────────────────────────────────────────
+
+  function focusMarker(id) {
+    const marker = markerById.get(id)
+    if (!marker) return
+    setSelectedMarkerId(id)
+    setSelectedRouteId(null)
+    setMenuOpen(false)
+    setFollowVessel(false)
+    live.current.followVessel = false
+    map.current?.flyTo(marker.coords, Math.max(map.current.getZoom(), 15), { duration: 0.9 })
+  }
+
+  function deleteMarker(id) {
+    const index = markers.findIndex((item) => item.id === id)
+    const marker = markers[index]
+    if (!marker) return
+    const removedRoutes = markerRoutes.filter((route) => route.markerIds.includes(id))
+    setMarkers((list) => list.filter((item) => item.id !== id))
+    setMarkerRoutes((list) => list.filter((route) => !route.markerIds.includes(id)))
+    if (routeBuilder?.markerIds.includes(id)) setRouteBuilder(null)
+    if (selectedMarkerId === id) setSelectedMarkerId(null)
+    if (removedRoutes.some((route) => route.id === selectedRouteId)) setSelectedRouteId(null)
+    notify(`Deleted ${marker.name}${removedRoutes.length ? ` and ${plural(removedRoutes.length, 'route')}` : ''}`, {
+      action: {
+        label: 'Undo',
+        undo: true,
+        run: () => {
+          setMarkers((list) => list.some((item) => item.id === id) ? list : list.toSpliced(Math.min(index, list.length), 0, marker))
+          setMarkerRoutes((list) => [...list, ...removedRoutes.filter((route) => !list.some((item) => item.id === route.id))])
+        },
+      },
+    })
+  }
+
+  function startRoute() {
+    if (!selectedMarker) return
+    setRouteBuilder({ markerIds: [selectedMarker.id] })
+    setSelectedMarkerId(null)
+    setSelectedRouteId(null)
+  }
+
+  function finishRoute() {
+    const ids = routeBuilder?.markerIds || []
+    const points = ids.map((id) => markerById.get(id)?.coords).filter(Boolean)
+    if (points.length < 2) {
+      notify('Add at least one more marker to make a route.')
+      return
+    }
+    setMarkerRoutes((list) => [...list, { id: uid(), markerIds: ids, points, createdAt: Date.now() }])
+    setRouteBuilder(null)
+    notify(`Route saved · ${formatDistance(pathLengthMeters(points))}`)
+  }
+
+  function deleteRoute(id) {
+    const index = markerRoutes.findIndex((item) => item.id === id)
+    const route = markerRoutes[index]
+    if (!route) return
+    setMarkerRoutes((list) => list.filter((item) => item.id !== id))
+    if (selectedRouteId === id) setSelectedRouteId(null)
+    notify('Route deleted', { action: { label: 'Undo', undo: true, run: () => setMarkerRoutes((list) => list.some((item) => item.id === id) ? list : list.toSpliced(Math.min(index, list.length), 0, route)) } })
+  }
+
+  function focusRoute(id) {
+    const route = markerRoutes.find((item) => item.id === id)
+    if (!route) return
+    setSelectedRouteId(id)
+    setSelectedMarkerId(null)
+    setMenuOpen(false)
+    setFollowVessel(false)
+    live.current.followVessel = false
+    map.current?.flyToBounds(L.latLngBounds(route.points), { padding: [70, 70], maxZoom: 16, duration: 0.9 })
+  }
+
+  const routeName = (route) => {
+    const names = route.markerIds.map((id) => markerById.get(id)?.name).filter(Boolean)
+    return names.length ? names.join(' → ') : 'Marker route'
+  }
+
+  // ── Add / edit dialog ─────────────────────────────────────────────────────
+
+  const mapCenter = () => {
+    const center = map.current?.getCenter()
+    return center ? [center.lat, center.lng] : DEFAULT_VIEW.center
+  }
+
+  function openNewPoint(kind) {
+    // Markers default to where the boat is; destinations to the middle of the chart.
+    const atBoat = kind === 'marker' && fix
+    setDraft({
+      kind, id: null, name: '', type: MARKER_TYPES[0].value, depth: '',
+      coords: atBoat ? fix.coords : mapCenter(),
+      source: atBoat ? (fix.manual ? 'manual-position' : 'position') : 'center',
+      manualOpen: false, latText: '', lonText: '', errors: {}, awaitingFix: false,
+    })
+    setMenuOpen(false)
+    setLayersOpen(false)
+    setPicking(null)
+    setPointDialogOpen(true)
+  }
+
+  function editPoint(kind, id) {
+    const item = (kind === 'marker' ? markers : destinations).find((entry) => entry.id === id)
+    if (!item) return
+    setDraft({
+      kind, id, name: item.name, type: item.type || MARKER_TYPES[0].value, depth: item.depth != null ? String(item.depth) : '',
+      coords: item.coords, source: 'saved', manualOpen: false, latText: '', lonText: '', errors: {}, awaitingFix: false,
+    })
+    setMenuOpen(false)
+    setSelectedMarkerId(null)
+    setPointDialogOpen(true)
+  }
+
+  function closeDraft() {
+    setPointDialogOpen(false)
+    setDraft(null)
+    setPicking(null)
+  }
+
+  const updateDraft = (patch) => setDraft((current) => current ? { ...current, ...patch, errors: { ...current.errors, ...Object.fromEntries(Object.keys(patch).map((key) => [key === 'latText' || key === 'lonText' ? 'coords' : key, undefined])) } } : current)
+
+  function pickDraftOnChart() {
+    setPointDialogOpen(false)
+    setPicking('draft')
+    setLayersOpen(false)
+  }
+
+  function useBoatPositionForDraft() {
+    if (fix) {
+      setDraft((current) => ({ ...current, coords: fix.coords, source: fix.manual ? 'manual-position' : 'position', manualOpen: false, errors: { ...current.errors, coords: undefined } }))
+      return
+    }
+    setDraft((current) => ({ ...current, awaitingFix: true }))
+    locate()
+  }
+
+  useEffect(() => {
+    if (!fix) return
+    setDraft((current) => current?.awaitingFix ? { ...current, coords: fix.coords, source: fix.manual ? 'manual-position' : 'position', awaitingFix: false, manualOpen: false } : current)
+  }, [fix])
+  useEffect(() => {
+    if (!locating) setDraft((current) => current?.awaitingFix ? { ...current, awaitingFix: false } : current)
+  }, [locating])
+
+  function toggleDraftManual() {
+    setDraft((current) => {
+      if (current.manualOpen) return { ...current, manualOpen: false, errors: { ...current.errors, coords: undefined } }
+      const [lat, lon] = current.coords || []
+      return { ...current, manualOpen: true, latText: Number.isFinite(lat) ? lat.toFixed(6) : '', lonText: Number.isFinite(lon) ? lon.toFixed(6) : '' }
+    })
+  }
+
+  // A "lat, lon" pair in Latitude is split on paste or when leaving the field.
+  // Splitting while typing would fire too early ("27 36.2 N, 8" already reads as a pair).
+  function updateDraftCoordText(axis, text, { allowPair = false } = {}) {
+    setDraft((current) => {
+      if (!current) return current
+      const pair = axis === 'lat' && allowPair ? parseCoordinatePair(text) : null
+      if (pair) return { ...current, latText: pair[0].toFixed(6), lonText: pair[1].toFixed(6), coords: pair, source: 'manual', errors: { ...current.errors, coords: undefined } }
+      const next = { ...current, [axis === 'lat' ? 'latText' : 'lonText']: text, errors: { ...current.errors, coords: undefined } }
+      const lat = parseCoordinate(next.latText, 'lat')
+      const lon = parseCoordinate(next.lonText, 'lon')
+      if (Number.isFinite(lat) && Number.isFinite(lon)) Object.assign(next, { coords: [lat, lon], source: 'manual' })
       return next
     })
   }
 
-  function toggleMapStyle() { setMapStyle((style) => style === 'satellite' ? 'nautical' : style === 'nautical' ? 'enc' : 'satellite') }
-
-  function selectDestination(id) {
-    activeDestinationRef.current = id
-    setActiveDestination(id)
-    const destination = destinations.find((item) => item.id === id)
-    if (destination) map.current?.flyTo(destination.coords, 15)
-    setNotice(`Showing routes to ${destination?.name || 'destination'}`)
-    setDestDropdownOpen(false)
-  }
-
-  // Full marker editing: open modal pre-filled with all current values
-  function editMarker(id) {
-    const marker = markers.find((item) => item.id === id)
-    if (!marker) return
-    setEditingMarker({ id: marker.id, name: marker.name, type: marker.type || 'Fish spot', depth: marker.depth || '', coords: [...marker.coords] })
-  }
-
-  function saveMarkerEdit() {
-    if (!editingMarker) return
-    if (!editingMarker.name.trim()) { setNotice('Give this location a name'); return }
-    setMarkers((list) => list.map((item) => item.id === editingMarker.id
-      ? { ...item, name: editingMarker.name.trim(), type: editingMarker.type, depth: editingMarker.depth || null, coords: editingMarker.coords }
-      : item
-    ))
-    setEditingMarker(null)
-    setNotice('Marker updated')
-  }
-
-  // Enter relocation mode: next map click sets the new coords inside editingMarker
-  function startMarkerRelocation() {
-    relocatingMarkerRef.current = true
-    setRelocatingMarker(true)
-    setNotice('Tap the map to set the new marker location')
-  }
-
-  function deleteMarker(id) {
-    const marker = markers.find((item) => item.id === id)
-    if (!marker || !window.confirm(`Delete "${marker.name}"?`)) return
-    const removedRouteCount = markerRoutes.filter((route) => route.markerIds?.includes(id)).length
-    setMarkers((list) => list.filter((item) => item.id !== id))
-    setMarkerRoutes((routes) => routes.filter((route) => !route.markerIds?.includes(id)))
-    if (routeBuilderRef.current?.markerIds.includes(id)) {
-      routeBuilderRef.current = null
-      setRouteBuilder(null)
+  function saveDraft(event) {
+    event.preventDefault()
+    if (!draft) return
+    const errors = {}
+    const name = draft.name.replace(/\s+/g, ' ').trim()
+    if (!name) errors.name = draft.kind === 'destination' ? 'Give this destination a name.' : 'Give this marker a name.'
+    let coords = draft.coords
+    if (draft.manualOpen) {
+      const pair = parseCoordinatePair(draft.latText)
+      const lat = pair ? pair[0] : parseCoordinate(draft.latText, 'lat')
+      const lon = pair ? pair[1] : parseCoordinate(draft.lonText, 'lon')
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) errors.coords = 'Check the coordinates. Latitude runs 0–90° N or S, longitude 0–180° E or W.'
+      else coords = [lat, lon]
     }
-    if (selectedMarker?.id === id) setSelectedMarker(null)
-    if (selectedMarkerRoute?.markerIds.includes(id)) setSelectedMarkerRoute(null)
-    setNotice(removedRouteCount ? `Marker and ${removedRouteCount} connected route${removedRouteCount === 1 ? '' : 's'} deleted` : 'Marker deleted')
-  }
+    if (!errors.coords && !isValidCoords(coords)) errors.coords = 'Choose a location: pick it on the chart or enter coordinates.'
+    let depth = null
+    if (draft.kind === 'marker' && String(draft.depth).trim() !== '') {
+      depth = Number(String(draft.depth).replace(',', '.'))
+      if (!Number.isFinite(depth) || depth <= 0) errors.depth = 'Enter the depth in feet, or leave it blank.'
+    }
+    if (Object.keys(errors).length) {
+      setDraft((current) => ({ ...current, errors }))
+      requestAnimationFrame(() => document.querySelector('.point-dialog [aria-invalid="true"]')?.focus())
+      return
+    }
+    coords = roundCoords(coords)
 
-  function deleteMarkerRoute(id) {
-    const route = markerRoutes.find((item) => item.id === id)
-    if (!route || !window.confirm('Delete this marker route?')) return
-    setMarkerRoutes((routes) => routes.filter((item) => item.id !== id))
-    setSelectedMarkerRoute(null)
-    setNotice('Marker route deleted')
-  }
-
-  function startMarkerPlacement(kind) {
-    if (kind === 'map') {
-      markerPlacementRef.current = 'map'
-      setMarkerPlacement('map')
-      setMode(null)
-      setNotice('Tap the chart to choose the marker location')
+    if (draft.kind === 'destination') {
+      if (draft.id) {
+        setDestinations((list) => list.map((item) => item.id === draft.id ? { ...item, name, coords } : item))
+        revealOnChart(coords)
+        notify(`${name} updated`)
+      } else {
+        const destination = { id: uid(), name, coords }
+        setDestinations((list) => [...list, destination])
+        if (tracking) {
+          notify(`${name} saved. Switch to it after this trip.`)
+        } else {
+          setActiveDestinationId(destination.id)
+          setFollowVessel(false)
+          live.current.followVessel = false
+          frameDestination(destination)
+          notify(`Heading to ${name}`)
+        }
+      }
+    } else if (draft.id) {
+      setMarkers((list) => list.map((item) => item.id === draft.id ? { ...item, name, type: draft.type, depth, coords } : item))
+      setMarkerRoutes((list) => list.map((route) => route.markerIds.includes(draft.id)
+        ? { ...route, points: route.markerIds.map((id) => id === draft.id ? coords : markerById.get(id)?.coords).filter(Boolean) }
+        : route))
+      revealOnChart(coords)
+      notify(`${name} updated`)
     } else {
-      markerPlacementRef.current = null
-      setMarkerPlacement(null)
-      setDraft((current) => ({ ...current, coords: null }))
-      setMode('marker')
+      setMarkers((list) => [...list, { id: uid(), name, type: draft.type, coords, depth }])
+      revealOnChart(coords)
+      notify(`${name} saved`)
+    }
+    keepStorage()
+    setPointDialogOpen(false)
+    setDraft(null)
+  }
+
+  function deleteFromDraft() {
+    if (!draft?.id) return
+    const { kind, id } = draft
+    setPointDialogOpen(false)
+    setDraft(null)
+    if (kind === 'destination') deleteDestination(id)
+    else deleteMarker(id)
+  }
+
+  // ── Picking on the chart ──────────────────────────────────────────────────
+
+  function startManualPosition() {
+    setMenuOpen(false)
+    setLayersOpen(false)
+    setPicking('position')
+  }
+
+  function cancelPicking() {
+    const wasDraft = picking === 'draft'
+    setPicking(null)
+    if (wasDraft && draft) setPointDialogOpen(true)
+  }
+
+  // ── Panels ────────────────────────────────────────────────────────────────
+
+  function showSection(id) {
+    setOpenSection(id)
+    if (isMobile) {
+      setMenuOpen(true)
+    } else {
+      requestAnimationFrame(() => document.getElementById(`side-${id}-heading`)?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
     }
   }
 
-  function startMarkerRoute() {
-    if (!selectedMarker) return
-    const next = { markerIds: [selectedMarker.id], points: [selectedMarker.coords] }
-    routeBuilderRef.current = next
-    setRouteBuilder(next)
-    setSelectedMarker(null)
-    setNotice(`Route started at ${selectedMarker.name} — click more markers`)
+  useEffect(() => { if (!isMobile) setMenuOpen(false) }, [isMobile])
+
+  function toggleFollowHeading() {
+    const next = !followHeading
+    setFollowHeading(next)
+    if (!next) notify('North-up chart')
+    else notify(tracking || course != null ? 'Chart turns with your course' : 'Chart will turn with your course once you’re underway')
   }
 
-  function finishMarkerRoute() {
-    const builder = routeBuilderRef.current
-    if (!builder) return
-    if (builder.points.length > 1) {
-      setMarkerRoutes((routes) => [...routes, { id: uid(), ...builder, createdAt: Date.now() }])
-      setNotice('Marker route saved')
-    } else setNotice('Add at least one more marker to save this route')
-    routeBuilderRef.current = null
-    setRouteBuilder(null)
+  function changeMapStyle(style) {
+    setMapStyle(style)
   }
 
-  async function exportZip() {
-    const zip = new JSZip()
-    zip.file('helm-navigation.json', JSON.stringify({ version: 2, exportedAt: new Date().toISOString(), markers, destinations, trips, markerRoutes }, null, 2))
-    const blob = await zip.generateAsync({ type: 'blob' })
-    const link = document.createElement('a'); link.href = URL.createObjectURL(blob); link.download = `helm-navigation-${new Date().toISOString().slice(0, 10)}.zip`; link.click(); URL.revokeObjectURL(link.href)
-    setNotice('Navigation backup exported')
+  // Close the layers panel on outside press or Escape.
+  useEffect(() => {
+    if (!layersOpen) return undefined
+    const onPointerDown = (event) => {
+      if (layersRef.current?.contains(event.target)) return
+      setLayersOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    return () => document.removeEventListener('pointerdown', onPointerDown)
+  }, [layersOpen])
+
+  useEffect(() => {
+    const onKeyDown = (event) => {
+      if (event.key !== 'Escape' || document.querySelector('dialog[open]')) return
+      if (layersOpen) setLayersOpen(false)
+      else if (picking) live.current.cancelPicking?.()
+      else if (routeBuilder) setRouteBuilder(null)
+      else if (depthPanelOpen) setDepthPanelOpen(false)
+      else if (selectedMarkerId || selectedRouteId) { setSelectedMarkerId(null); setSelectedRouteId(null) }
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [layersOpen, picking, routeBuilder, depthPanelOpen, selectedMarkerId, selectedRouteId])
+
+  // ── Sharing, backup, import ───────────────────────────────────────────────
+
+  const hasAnyData = markers.length + destinations.length + trips.length + markerRoutes.length > 0
+
+  // ── Sending points ────────────────────────────────────────────────────────
+  // A link holds the points themselves and opens the hosted Helm, which offers
+  // to add them. Phones hand it to the share sheet (Messages, WhatsApp, mail).
+  // Computers copy it instead: a desktop share sheet often has nowhere useful
+  // to send it, and pasting into a text or email always works.
+
+  async function sendPoints(data) {
+    const counts = countNavigation(data)
+    if (!counts.markers && !counts.destinations && !counts.trips && !counts.routes) {
+      notify('Add a marker or destination first. There’s nothing to send yet.')
+      return
+    }
+    setSharing(true)
+    try {
+      const link = await buildShareLink(data)
+      const summary = describeCounts(countNavigation(link.data))
+      const notes = [
+        link.leftOutTrips ? `${plural(link.leftOutTrips, 'older trip')} left out to keep the link short.` : null,
+        link.url.length > SHARE_LINK_LIMIT ? 'It’s a long link. If it won’t open, send a backup file instead.' : null,
+      ].filter(Boolean).join(' ')
+      if (navigator.share && touch) {
+        try {
+          await navigator.share({ title: 'Helm', text: `Open this to add ${summary} to your Helm chart.`, url: link.url })
+          notify(`Shared ${summary}.${notes ? ` ${notes}` : ''}`)
+          return
+        } catch (error) {
+          if (error?.name === 'AbortError') return
+        }
+      }
+      try {
+        await navigator.clipboard.writeText(link.url)
+        notify(`Link copied with ${summary}. Paste it into a text or email.${notes ? ` ${notes}` : ''}`, { duration: notes ? 10000 : 6000 })
+      } catch {
+        // No clipboard access (some browsers after a pause, older webviews): show the link to copy by hand.
+        setShareLink({ url: link.url, summary, notes })
+      }
+    } catch (error) {
+      notify(error?.message || 'The link couldn’t be made. Try again.', { tone: 'error' })
+    } finally {
+      setSharing(false)
+    }
   }
 
-  async function importZip(event) {
+  const sendEverything = () => sendPoints({ markers, destinations, trips, markerRoutes })
+  const sendMarker = (marker) => sendPoints({ markers: [marker], destinations: [], trips: [], markerRoutes: [] })
+  const sendRoute = (route) => sendPoints({
+    markers: route.markerIds.map((id) => markerById.get(id)).filter(Boolean),
+    destinations: [],
+    trips: [],
+    markerRoutes: [route],
+  })
+
+  async function copyShareUrl() {
+    try {
+      await navigator.clipboard.writeText(shareLink.url)
+      setShareLink(null)
+      notify('Link copied. Paste it into a text or email.')
+    } catch {
+      document.querySelector('.share-text')?.select()
+      notify('Copying is blocked here. The link is selected, so copy it with your keyboard or a long press.', { tone: 'error' })
+    }
+  }
+
+  async function shareFromDialog() {
+    try {
+      await navigator.share({ title: 'Helm', text: `Open this to add ${shareLink.summary} to your Helm chart.`, url: shareLink.url })
+      setShareLink(null)
+    } catch (error) {
+      if (error?.name !== 'AbortError') notify('Sharing isn’t available here. Copy the link instead.', { tone: 'error' })
+    }
+  }
+
+  async function exportBackup() {
+    if (!hasAnyData) {
+      notify('Nothing to back up yet.')
+      return
+    }
+    try {
+      await downloadBackup({ markers, destinations, trips, markerRoutes })
+      const time = Date.now()
+      setLastBackupAt(time)
+      writeStored('lastBackupAt', time)
+      notify('Backup saved to your downloads.')
+    } catch {
+      notify('The backup couldn’t be created. Try again.', { tone: 'error' })
+    }
+  }
+
+  async function importBackupFile(event) {
     const file = event.target.files?.[0]
     event.target.value = ''
     if (!file) return
     try {
-      const zip = await JSZip.loadAsync(file)
-      const jsonFile = zip.file('helm-navigation.json')
-      if (!jsonFile) throw new Error('This ZIP does not contain Helm navigation data.')
-      const data = JSON.parse(await jsonFile.async('string'))
-      if (!Array.isArray(data.markers) || !Array.isArray(data.destinations) || !Array.isArray(data.trips)) throw new Error('Invalid Helm navigation backup.')
-      setMarkers(data.markers); setDestinations(data.destinations); setTrips(data.trips); setMarkerRoutes(Array.isArray(data.markerRoutes) ? data.markerRoutes : []); activeDestinationRef.current = null; setActiveDestination(null); setNotice('Navigation backup imported')
-    } catch (error) { setNotice(error.message || 'Could not import that ZIP') }
-  }
-
-  async function toggleHeading() {
-    if (followHeading) { setFollowHeading(false); setNotice('North-up map'); return }
-    headingRef.current = 0; hasHeadingRef.current = false; lastTravelPointRef.current = { latitude: position[0], longitude: position[1] }
-    setFollowHeading(true); setNotice(tracking ? 'Following your GPS course' : 'Start tracking to follow your boat course')
-  }
-
-  function savePoint() {
-    if (!draft.name.trim()) { setNotice('Give this location a name'); return }
-    const coords = draft.coords ? [Number(draft.coords[0]), Number(draft.coords[1])] : position
-    if (!Number.isFinite(coords[0]) || !Number.isFinite(coords[1]) || coords[0] < -90 || coords[0] > 90 || coords[1] < -180 || coords[1] > 180) {
-      setNotice('Enter valid latitude and longitude'); return
-    }
-    if (mode === 'destination') {
-      const item = { id: uid(), name: draft.name.trim(), coords }
-      setDestinations((list) => [...list, item]); activeDestinationRef.current = item.id; setActiveDestination(item.id); setNotice(`${item.name} is ready for a trip`)
-    } else {
-      setMarkers((list) => [...list, { id: uid(), name: draft.name.trim(), type: draft.type, coords, depth: depth || null }]); setNotice('Marker dropped')
-    }
-    setMode(null); setDraft({ name: '', type: 'Fish spot', coords: null }); setDepth('')
-  }
-
-  const active = destinations.find((destination) => destination.id === activeDestination)
-  const depthPoints = markers.filter((marker) => Number.isFinite(Number(marker.depth)) && Number(marker.depth) > 0).sort((a, b) => Number(a.depth) - Number(b.depth))
-  const maxDepth = Math.max(...depthPoints.map((marker) => Number(marker.depth)), 1)
-
-
-  // Force fully remove any ENC/Chart grid layers and recreate them.
-  function forceRecreateEncLayers() {
-    try {
-      if (!map.current || !window.L) return
-      console.log('Forcing full ENC layer recreate — removing existing grid layers')
-      // remove tracked tileLayers
-      tileLayers.current.forEach((layer) => { try { layer.remove() } catch (e) {} })
-      tileLayers.current = []
-      // also remove any GridLayer instances directly on the map
-      map.current.eachLayer((layer) => {
-        try {
-          if (window.L && layer instanceof window.L.GridLayer) {
-            map.current.removeLayer(layer)
-          }
-        } catch (e) { }
-      })
-      // small delay then bump encRefresh to trigger effect that recreates layers
-      setNotice('Refreshing ENC layers…')
-      setTimeout(() => setEncRefresh((n) => n + 1), 80)
-    } catch (e) { console.error('forceRecreateEncLayers error', e) }
-  }
-
-  const [fabPos, setFabPos] = useState(null)
-  const [drawerOpen, setDrawerOpen] = useState(false)
-  const [expandedCategory, setExpandedCategory] = useState('voyage')
-  const fabDragRef = useRef({ isDragging: false, startX: 0, startY: 0, initialX: 0, initialY: 0, moved: false, suppressClick: false })
-
-  function handleFabPointerDown(e) {
-    e.preventDefault()
-    e.currentTarget.setPointerCapture(e.pointerId)
-    const rect = e.currentTarget.getBoundingClientRect()
-    fabDragRef.current = {
-      isDragging: true,
-      startX: e.clientX,
-      startY: e.clientY,
-      initialX: rect.left,
-      initialY: rect.top,
-      moved: false,
-      suppressClick: false
+      offerImport('file', await readBackup(file))
+    } catch (error) {
+      notify(error.message || 'That backup couldn’t be read.', { tone: 'error' })
     }
   }
 
-  function handleFabPointerMove(e) {
-    if (!fabDragRef.current.isDragging) return
-    const dx = e.clientX - fabDragRef.current.startX
-    const dy = e.clientY - fabDragRef.current.startY
-    if (Math.hypot(dx, dy) > 5) {
-      fabDragRef.current.moved = true
-      const maxRight = (window.innerWidth || document.documentElement.clientWidth) - 62
-      const maxBottom = (window.innerHeight || document.documentElement.clientHeight) - 62
-      const nextX = Math.max(10, Math.min(maxRight, fabDragRef.current.initialX + dx))
-      const nextY = Math.max(10, Math.min(maxBottom, fabDragRef.current.initialY + dy))
-      setFabPos({ x: nextX, y: nextY })
-    }
-  }
-
-  function handleFabPointerUp(e) {
-    if (!fabDragRef.current.isDragging) return
-    try { e.currentTarget.releasePointerCapture(e.pointerId) } catch {}
-    // Let the button's click event handle activation. This is more reliable for
-    // touch browsers than relying on pointerup to open the drawer.
-    fabDragRef.current.suppressClick = fabDragRef.current.moved
-    fabDragRef.current.isDragging = false
-  }
-
-  async function shareNavigation() {
-    const payload = { version: 2, markers, destinations, trips, markerRoutes }
-    const url = `${SHARED_MAP_URL}#share=${await encodeShareData(payload)}`
-    const shareData = { title: 'HELM navigation map', text: 'Open my shared HELM navigation map.', url }
-    if (navigator.share) {
-      try {
-        await navigator.share(shareData)
-        setNotice('Shared navigation map')
-        return url
-      } catch (error) {
-        if (error?.name === 'AbortError') { setNotice('Sharing cancelled'); return url }
-      }
-    }
-    try {
-      await navigator.clipboard?.writeText(url)
-      setNotice('Share link copied — paste it into a text')
-    } catch {
-      setShareUrl(url)
-      setNotice('Copy the link below and send it by text')
-    }
-    return url
-  }
-
-  function handleFabClick() {
-    if (fabDragRef.current.suppressClick) {
-      fabDragRef.current.suppressClick = false
+  function offerImport(source, data) {
+    const counts = countNavigation(data)
+    if (!counts.markers && !counts.destinations && !counts.trips && !counts.routes) {
+      notify(source === 'link' ? 'That share link is empty.' : 'That backup is empty.')
       return
     }
-    setDrawerOpen((prev) => !prev)
+    if (!hasAnyData) {
+      applyImport({ source, data, counts }, 'replace')
+      return
+    }
+    setMenuOpen(false)
+    setPendingImport({ source, data, counts })
   }
 
-  const renderUtilityControls = (isDrawer = false) => {
-    const category = (id, label, content) => isDrawer ? (
-      <section className="drawer-category" key={id}>
-        <button
-          type="button"
-          className="drawer-category-toggle"
-          aria-expanded={expandedCategory === id}
-          onClick={() => setExpandedCategory((current) => current === id ? null : id)}
-        >
-          <span>{label}</span>
-          <span className="drawer-category-arrow">{expandedCategory === id ? '−' : '+'}</span>
-        </button>
-        {expandedCategory === id && <div className="drawer-category-content">{content}</div>}
-      </section>
-    ) : content
+  function applyImport(request, mode) {
+    if (tracking && mode === 'replace') {
+      notify('End your trip before replacing your data.')
+      return
+    }
+    const current = { markers, destinations, trips, markerRoutes }
+    const next = mode === 'replace' ? request.data : mergeNavigation(current, request.data)
+    setMarkers(next.markers)
+    setDestinations(next.destinations)
+    setTrips(next.trips)
+    setMarkerRoutes(next.markerRoutes)
+    if (mode === 'replace') {
+      setActiveDestinationId(null)
+      setSelectedMarkerId(null)
+      setSelectedRouteId(null)
+      setRouteBuilder(null)
+    }
+    setPendingImport(null)
+    keepStorage()
+    const added = mode === 'replace' ? request.counts : {
+      markers: next.markers.length - markers.length,
+      destinations: next.destinations.length - destinations.length,
+      trips: next.trips.length - trips.length,
+      routes: next.markerRoutes.length - markerRoutes.length,
+    }
+    const addedTotal = added.markers + added.destinations + added.trips + added.routes
+    notify(addedTotal ? `${mode === 'replace' ? 'Loaded' : 'Added'} ${describeCounts(added)}` : 'Everything in it was already on this device.')
+    const points = [...request.data.markers.map((item) => item.coords), ...request.data.destinations.map((item) => item.coords)]
+    if (points.length && map.current) {
+      setFollowVessel(false)
+      live.current.followVessel = false
+      map.current.flyToBounds(L.latLngBounds(points), { padding: [60, 60], maxZoom: 15, duration: 1 })
+    }
+  }
+
+  // Shared links: ask before touching saved data, then clear the hash so a
+  // reload doesn't import the same link again.
+  useEffect(() => {
+    let cancelled = false
+    const load = () => {
+      if (!hasShareHash()) return
+      readShareHash().then(
+        (data) => {
+          if (cancelled) return
+          clearShareHash()
+          if (!data) {
+            notify('This link is incomplete. It may have been cut off when it was sent, so ask for it again.', { tone: 'error' })
+            return
+          }
+          live.current.offerImport?.('link', data)
+        },
+        // Couldn't load the unzip code (offline). Keep the link so a reload can retry.
+        (error) => {
+          if (!cancelled) notify(error.message, { tone: 'error' })
+        },
+      )
+    }
+    load()
+    // Warm up the ZIP code once the chart is showing, so backups work offline later.
+    const warmUp = window.requestIdleCallback
+      ? window.requestIdleCallback(preloadZipSupport, { timeout: 4000 })
+      : window.setTimeout(preloadZipSupport, 2500)
+    window.addEventListener('hashchange', load)
+    return () => {
+      cancelled = true
+      if (window.cancelIdleCallback) window.cancelIdleCallback(warmUp)
+      else window.clearTimeout(warmUp)
+      window.removeEventListener('hashchange', load)
+    }
+  }, [notify])
+
+  // ── Leaflet → React handlers (always the latest closures) ─────────────────
+
+  useLayoutEffect(() => {
+    Object.assign(live.current, {
+      tracking,
+      activeTripId,
+      followVessel,
+      applyPosition,
+      offerImport,
+      resumeTrip,
+      cancelPicking,
+      onUserPan: () => {
+        if (!live.current.followVessel) return
+        live.current.followVessel = false
+        setFollowVessel(false)
+      },
+      onMapClick: (coords) => {
+        if (picking === 'position') {
+          setPicking(null)
+          applyPosition({ coords: { latitude: coords[0], longitude: coords[1], accuracy: 0 }, timestamp: Date.now() }, { manual: true, recenter: 'none' })
+          notify('Boat position set by hand')
+          return
+        }
+        if (picking === 'draft') {
+          setDraft((current) => current ? { ...current, coords, source: 'chart', manualOpen: false, errors: { ...current.errors, coords: undefined } } : current)
+          setPicking(null)
+          setPointDialogOpen(true)
+          return
+        }
+        if (routeBuilder) return
+        setSelectedMarkerId(null)
+        setSelectedRouteId(null)
+        setLayersOpen(false)
+      },
+      onMarkerClick: (id) => {
+        if (picking) return
+        if (routeBuilder) {
+          if (routeBuilder.markerIds.at(-1) === id) return
+          setRouteBuilder({ markerIds: [...routeBuilder.markerIds, id] })
+          return
+        }
+        setSelectedMarkerId(id)
+        setSelectedRouteId(null)
+        setDepthPanelOpen(false)
+      },
+      onDestinationClick: (id) => {
+        if (picking || routeBuilder) return
+        if (id === activeDestinationId) frameDestination(destinations.find((item) => item.id === id))
+        else selectDestination(id)
+      },
+      onRouteClick: (id) => {
+        if (picking || routeBuilder) return
+        setSelectedRouteId(id)
+        setSelectedMarkerId(null)
+      },
+    })
+  })
+
+  // ── Render helpers ────────────────────────────────────────────────────────
+
+  const gpsLabel = fix
+    ? fix.manual
+      ? 'Position set by hand'
+      : gpsLive ? `GPS ±${Math.round(fix.accuracy ?? 0)} m` : `Last fix at ${timeOfDayFormat.format(fix.time)}`
+    : locating ? 'Finding your position…' : 'No position yet'
+  const filteredMarkers = markerFilter.trim()
+    ? markers.filter((marker) => `${marker.name} ${marker.type}`.toLowerCase().includes(markerFilter.trim().toLowerCase()))
+    : markers
+  const depthPoints = markers.filter((marker) => marker.depth > 0).sort((a, b) => a.depth - b.depth)
+  const maxDepth = Math.max(1, ...depthPoints.map((marker) => marker.depth))
+
+  const tripButton = (className = '') => (
+    <button
+      type="button"
+      className={`btn btn-primary ${tracking ? 'is-recording' : ''} ${className}`}
+      onClick={tracking ? stopTrip : startTrip}
+      disabled={acquiring}
+    >
+      <Icon name={acquiring ? 'loader' : tracking ? 'stop' : activeDestination ? 'play' : 'flag'} size={18} className={acquiring ? 'spin' : ''} />
+      <span>{acquiring ? 'Getting GPS fix…' : tracking ? 'End trip' : activeDestination ? 'Start trip' : 'Choose destination'}</span>
+    </button>
+  )
+
+  const renderPanel = (variant) => {
+    const sheet = variant === 'sheet'
+    const sectionProps = (id) => ({
+      id: `${variant}-${id}`,
+      collapsible: sheet,
+      open: sheet ? openSection === id : true,
+      onToggle: () => setOpenSection((current) => current === id ? null : id),
+    })
 
     return (
-      <>
-      {isDrawer ? (
-        <div className="drawer-header">
+      <div className="panel">
+        <header className="panel-header">
           <div className="brand">
-            <div className="brand-mark">⌁</div>
-            <div><b>HELM</b><small>NAVIGATION UTILITIES</small></div>
+            <span className="brand-mark"><Icon name="helm" size={22} /></span>
+            <div>
+              {sheet ? <p className="brand-name" id="sheet-title">HELM</p> : <h1 className="brand-name">HELM</h1>}
+              <span className="brand-tagline">Marine navigation</span>
+            </div>
           </div>
-          <button type="button" className="drawer-close" aria-label="Close drawer" onClick={() => setDrawerOpen(false)}>×</button>
-        </div>
-      ) : (
-        <div className="brand">
-          <div className="brand-mark">⌁</div>
-          <div><b>HELM</b><small>MARINE NAVIGATION</small></div>
-        </div>
-      )}
+          {sheet && <button type="button" className="icon-btn" aria-label="Close menu" onClick={() => setMenuOpen(false)}><Icon name="x" /></button>}
+        </header>
 
-      <div className="status"><span className={tracking ? 'live-dot' : ''}></span>{notice}</div>
-
-      {category('voyage', 'YOUR VOYAGE', <section>
-        <p className="eyebrow">YOUR VOYAGE</p>
-        <h1>{active ? active.name : 'No destination set'}</h1>
-        <p className="subtle">{active ? `${selectedTrip?.points.length || 0} recorded waypoints` : 'Select a saved location to begin'}</p>
-        <button
-          className={tracking ? 'primary recording' : 'primary'}
-          onClick={() => { toggleTracking(); if (isDrawer && tracking) setDrawerOpen(false); }}
-          disabled={acquiringGPS}
-        >
-          {acquiringGPS ? '⌛  Obtaining GPS lock…' : tracking ? '■  End & save track' : '▶  Start trip tracking'}
-        </button>
-      </section>)}
-
-      {category('chart', 'CHART & DISPLAY', <section className="section">
-        <p className="eyebrow">CHART & DISPLAY</p>
-        <div className="drawer-controls-row">
-          <button
-            type="button"
-            className="drawer-chip"
-            onClick={toggleMapStyle}
-          >
-            {mapStyle === 'satellite' ? '◈ Style: Satellite' : mapStyle === 'nautical' ? '⌘ Style: Depth Chart' : '▣ Style: NOAA ENC'}
-          </button>
-          <button
-            type="button"
-            className="drawer-chip"
-            disabled={mapStyle === 'satellite'}
-            onClick={() => {
-              if (mapStyle === 'satellite') return
-              const next = noaaDepthUnits === 'meters' ? 'feet' : 'meters'
-              setNoaaDepthUnits(next)
-              store('noaaDepthUnits', next)
-              setNotice(`Depth units: ${next}`)
-              forceRecreateEncLayers()
-            }}
-          >
-            {noaaDepthUnits === 'meters' ? 'Units: Meters (m)' : 'Units: Feet (ft)'}
-          </button>
-        </div>
-        <div className="drawer-controls-row" style={{ marginTop: '8px' }}>
-          <button
-            type="button"
-            className={followHeading ? 'drawer-chip active' : 'drawer-chip'}
-            onClick={toggleHeading}
-          >
-            {followHeading ? '✦ Compass: Follow course' : '✧ Compass: North-up'}
-          </button>
-        </div>
-      </section>)}
-
-      {category('destinations', 'DESTINATIONS', <section className="section" ref={destDropdownRef}>
-        <p className="eyebrow">DESTINATIONS</p>
-        <div className="custom-dropdown">
-          <button
-            type="button"
-            className="dropdown-trigger"
-            onClick={() => setDestDropdownOpen(!destDropdownOpen)}
-          >
-            <span>◆</span>
-            <div className="trigger-text">
-              {active ? active.name : 'Select Destination'}
-              <small>{destinations.length} saved</small>
+        <section className="voyage" aria-labelledby={`${variant}-voyage-title`}>
+          <div className="voyage-head">
+            <span className={`voyage-icon${activeDestination ? '' : ' is-empty'}`}><Icon name="flag" size={20} /></span>
+            <div className="voyage-text">
+              <h2 className="voyage-title" id={`${variant}-voyage-title`}>{activeDestination ? activeDestination.name : 'No destination set'}</h2>
+              <p className="voyage-sub">
+                {tracking && activeTrip ? (
+                  <><span className="rec-dot" aria-hidden="true" />Recording · <span className="num">{formatClock(now - activeTrip.createdAt)}</span> · <span className="num">{formatDistance(pathLengthMeters(activeTrip.points))}</span></>
+                ) : activeDestination ? (
+                  destinationTrips.length ? `${plural(destinationTrips.length, 'trip')} · ${formatDistance(loggedMeters)} logged` : 'No trips recorded yet'
+                ) : 'Choose where you’re headed to see distance, bearing and ETA.'}
+              </p>
             </div>
-            <span className="arrow">{destDropdownOpen ? '▲' : '▼'}</span>
-          </button>
-          {destDropdownOpen && (
-            <div className="dropdown-menu">
-              <div className="dropdown-items">
-                {destinations.length ? (
-                  destinations.map((d) => (
-                    <button
-                      key={d.id}
-                      type="button"
-                      className={activeDestination === d.id ? 'dropdown-item active' : 'dropdown-item'}
-                      onClick={() => { selectDestination(d.id); if (isDrawer) setDrawerOpen(false); }}
-                    >
-                      <span>◆</span>
-                      <div>
-                        {d.name}
-                        <small>{trips.filter((t) => t.destinationId === d.id).length} {trips.filter((t) => t.destinationId === d.id).length === 1 ? 'trip' : 'trips'}</small>
-                      </div>
+            {activeDestination && !tracking && (
+              <button type="button" className="icon-btn sm" aria-label={`Stop navigating to ${activeDestination.name}`} title="Clear destination" onClick={clearDestination}><Icon name="x" size={18} /></button>
+            )}
+          </div>
+
+          {/* Empty readings say nothing until there's a position, so show the way to get one instead. */}
+          {activeDestination && fix && (
+            <dl className="readout">
+              {readout.map((item) => (
+                <div key={item.label}>
+                  <dt>{item.label}</dt>
+                  <dd className="num">{readoutValue(item)}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          {activeDestination && !fix && (
+            <p className="voyage-hint">
+              <button type="button" className="link-btn" onClick={locate} disabled={locating}>{locating ? 'Finding your position…' : 'Find your position'}</button> to see distance, bearing and ETA.
+            </p>
+          )}
+
+          {tripButton('btn-lg btn-block')}
+
+          {destinationTrips.length > 0 && (
+            <div className="trip-list">
+              <h3 className="subhead">Recorded trips</h3>
+              <ul className="item-list compact">
+                {(showAllTrips ? destinationTrips : destinationTrips.slice(0, RECENT_TRIPS_SHOWN)).map((trip) => {
+                  const live = trip.id === activeTripId
+                  return (
+                    <li key={trip.id} className="trip-row">
+                      <span className="trip-date">{tripDateFormat.format(trip.createdAt)}</span>
+                      <span className="trip-meta num">{formatDistance(pathLengthMeters(trip.points))}{trip.id !== activeTripId && (trip.endedAt ?? trip.updatedAt) ? ` · ${formatDuration(((trip.endedAt ?? trip.updatedAt) - trip.createdAt) / 1000)}` : ''}</span>
+                      {live ? <span className="trip-live">Recording</span> : (
+                        <button type="button" className="icon-btn sm danger" aria-label={`Delete trip from ${tripDateFormat.format(trip.createdAt)}`} onClick={() => deleteTrip(trip.id)}><Icon name="trash" size={17} /></button>
+                      )}
+                    </li>
+                  )
+                })}
+              </ul>
+              {destinationTrips.length > RECENT_TRIPS_SHOWN && (
+                <button type="button" className="btn btn-quiet btn-sm trips-toggle" aria-expanded={showAllTrips} onClick={() => setShowAllTrips((all) => !all)}>
+                  {showAllTrips ? 'Show recent trips only' : `Show all ${destinationTrips.length} trips`}
+                </button>
+              )}
+            </div>
+          )}
+        </section>
+
+        {/* With no destinations yet, the Choose destination button above is the way in. */}
+        {destinations.length > 0 && (
+          <PanelSection
+            {...sectionProps('destinations')}
+            title="Destinations"
+            count={destinations.length}
+            onAdd={() => openNewPoint('destination')}
+            addLabel="destination"
+          >
+            <ul className="item-list">
+              {destinations.map((destination) => {
+                const active = destination.id === activeDestinationId
+                const away = fix ? formatDistance(distanceMeters(fix.coords, destination.coords)) : null
+                const tripCount = trips.filter((trip) => trip.destinationId === destination.id).length
+                return (
+                  <li key={destination.id} className={`item${active ? ' is-active' : ''}`}>
+                    <button type="button" className="item-main" aria-current={active ? 'true' : undefined} onClick={() => selectDestination(destination.id)}>
+                      <span className="type-badge type-destination"><Icon name="flag" size={17} strokeWidth={2} /></span>
+                      <span className="item-text">
+                        <span className="item-title">{destination.name}</span>
+                        <span className="item-meta">{[active ? 'Heading here' : null, away, plural(tripCount, 'trip')].filter(Boolean).join(' · ')}</span>
+                      </span>
                     </button>
-                  ))
-                ) : (
-                  <p className="dropdown-empty-msg">No destinations saved</p>
-                )}
-              </div>
-              <button
-                type="button"
-                className="dropdown-add-btn"
-                onClick={() => { setMode('destination'); setDestDropdownOpen(false); if (isDrawer) setDrawerOpen(false); }}
-              >
-                ＋ Add destination
-              </button>
-            </div>
-          )}
-        </div>
-      </section>)}
+                    <div className="item-actions">
+                      <button type="button" className="icon-btn sm" aria-label={`Edit or delete ${destination.name}`} title="Edit" onClick={() => editPoint('destination', destination.id)}><Icon name="edit" size={17} /></button>
+                    </div>
+                  </li>
+                )
+              })}
+            </ul>
+          </PanelSection>
+        )}
 
-      {category('markers', 'SAVED MARKERS', <section className="section marker-section" ref={markerDropdownRef}>
-        <p className="eyebrow">SAVED MARKERS</p>
-        <div className="custom-dropdown">
-          <button
-            type="button"
-            className="dropdown-trigger"
-            onClick={() => setMarkerDropdownOpen(!markerDropdownOpen)}
-          >
-            <span>📍</span>
-            <div className="trigger-text">
-              Saved Markers
-              <small>{markers.length} marked spots</small>
-            </div>
-            <span className="arrow">{markerDropdownOpen ? '▲' : '▼'}</span>
-          </button>
-          {markerDropdownOpen && (
-            <div className="dropdown-menu">
-              <div className="dropdown-items">
-                {markers.length ? (
-                  markers.map((marker) => {
-                    const emoji = marker.type === 'Lobster pot' ? '⚓' : marker.type === 'Hazard' ? '⚠️' : marker.type === 'Anchor point' ? '⚓' : '🐟'
-                    return (
-                      <div className="dropdown-item-row" key={marker.id}>
-                        <button
-                          type="button"
-                          className="marker-jump"
-                          onClick={() => {
-                            map.current?.flyTo(marker.coords, 16)
-                            setMarkerDropdownOpen(false)
-                            if (isDrawer) setDrawerOpen(false)
-                          }}
-                        >
-                          <span>{emoji}</span>
-                          <div>
-                            {marker.name}
-                            <small>{marker.depth ? `${marker.depth} ft · ` : ''}{marker.type}</small>
-                          </div>
-                        </button>
-                        <div className="marker-actions">
-                          <button
-                            type="button"
-                            className="marker-action"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              editMarker(marker.id)
-                              setMarkerDropdownOpen(false)
-                              if (isDrawer) setDrawerOpen(false)
-                            }}
-                          >
-                            ✎
-                          </button>
-                          <button
-                            type="button"
-                            className="marker-action delete"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              deleteMarker(marker.id)
-                            }}
-                          >
-                            ×
-                          </button>
-                        </div>
+        <PanelSection
+          {...sectionProps('markers')}
+          title="Markers"
+          count={markers.length}
+          onAdd={() => openNewPoint('marker')}
+          addLabel="marker"
+        >
+          {markers.length > 6 && (
+            <label className="search-field">
+              <Icon name="search" size={17} />
+              <span className="sr-only">Filter markers</span>
+              <input type="search" value={markerFilter} onChange={(event) => setMarkerFilter(event.target.value)} placeholder="Filter by name or type" />
+            </label>
+          )}
+          {markers.length ? (
+            filteredMarkers.length ? (
+              <ul className="item-list">
+                {filteredMarkers.map((marker) => {
+                  const away = fix ? formatDistance(distanceMeters(fix.coords, marker.coords)) : null
+                  return (
+                    <li key={marker.id} className={`item${marker.id === selectedMarkerId ? ' is-active' : ''}`}>
+                      <button type="button" className="item-main" onClick={() => focusMarker(marker.id)}>
+                        <TypeBadge type={marker.type} />
+                        <span className="item-text">
+                          <span className="item-title">{marker.name}</span>
+                          <span className="item-meta">{[marker.type, marker.depth ? `${marker.depth} ft` : null, away].filter(Boolean).join(' · ')}</span>
+                        </span>
+                      </button>
+                      <div className="item-actions">
+                        <button type="button" className="icon-btn sm" aria-label={`Edit or delete ${marker.name}`} title="Edit" onClick={() => editPoint('marker', marker.id)}><Icon name="edit" size={17} /></button>
                       </div>
-                    )
-                  })
-                ) : (
-                  <p className="dropdown-empty-msg">Your fish and lobster markers will appear here.</p>
-                )}
-              </div>
+                    </li>
+                  )
+                })}
+              </ul>
+            ) : <p className="empty">No markers match “{markerFilter.trim()}”.</p>
+          ) : (
+            <div className="empty">
+              <p>Save fishing spots, pots, hazards and anchorages.</p>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => openNewPoint('marker')}><Icon name="pin" size={16} />Add marker</button>
             </div>
           )}
-        </div>
-      </section>)}
+          {depthPoints.length > 0 && (
+            <button type="button" className={`btn btn-secondary btn-sm section-extra${depthPanelOpen ? ' is-on' : ''}`} aria-pressed={depthPanelOpen} onClick={() => { setDepthPanelOpen((open) => !open); setMenuOpen(false) }}>
+              <Icon name="depth" size={16} />Depth report
+            </button>
+          )}
+        </PanelSection>
 
-      {category('quick-actions', 'QUICK ACTIONS', <section className="section">
-        <p className="eyebrow">QUICK ACTIONS</p>
-        <div className="quick-actions">
-          <button onClick={() => { setMode('marker'); if (isDrawer) setDrawerOpen(false); }}>🐟<span>Drop spot</span></button>
-          <button onClick={() => { locate(); if (isDrawer) setDrawerOpen(false); }}>◎<span>My location</span></button>
-          <button className={adjustingPosition ? 'adjusting' : ''} onClick={() => { togglePositionAdjustment(); if (isDrawer) setDrawerOpen(false); }}>⌖<span>Adjust spot</span></button>
-        </div>
-        <button className={showDepthChart ? 'depth-toggle active' : 'depth-toggle'} onClick={() => setShowDepthChart((visible) => !visible)}>▥ <span>{showDepthChart ? 'Hide depth chart reports' : 'Show depth chart reports'}</span></button>
-      </section>)}
+        {markerRoutes.length > 0 && (
+          <PanelSection {...sectionProps('routes')} title="Marker routes" count={markerRoutes.length}>
+            <ul className="item-list">
+              {markerRoutes.map((route) => (
+                <li key={route.id} className={`item${route.id === selectedRouteId ? ' is-active' : ''}`}>
+                  <button type="button" className="item-main" onClick={() => focusRoute(route.id)}>
+                    <span className="type-badge type-route"><Icon name="route" size={17} strokeWidth={2} /></span>
+                    <span className="item-text">
+                      <span className="item-title">{routeName(route)}</span>
+                      <span className="item-meta">{plural(route.markerIds.length, 'stop')} · {formatDistance(pathLengthMeters(route.points))}</span>
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </PanelSection>
+        )}
 
-      {category('storage', 'ROUTE STORAGE', <section className="section storage-section">
-        <p className="eyebrow">ROUTE STORAGE</p>
-        <div className="storage-actions">
-          <button onClick={exportZip}>⇩ Export ZIP</button>
-          <button onClick={() => fileInputRef.current?.click()}>⇧ Import ZIP</button>
-          <input ref={fileInputRef} type="file" accept=".zip,application/zip" onChange={importZip} hidden />
-        </div>
-        <button className="share-button" onClick={shareNavigation}>↗ Copy share link</button>
-      </section>)}
+        <PanelSection {...sectionProps('data')} title="Share & backup">
+          <button type="button" className="btn btn-secondary btn-block" onClick={sendEverything} disabled={sharing}>
+            <Icon name={sharing ? 'loader' : 'share'} size={17} className={sharing ? 'spin' : ''} />Send your points
+          </button>
+          <div className="backup-actions">
+            <button type="button" className="btn btn-quiet btn-sm" onClick={exportBackup}><Icon name="download" size={16} />Save backup</button>
+            <button type="button" className="btn btn-quiet btn-sm" onClick={() => fileInput.current?.click()}><Icon name="upload" size={16} />Open backup</button>
+          </div>
+          <p className="fine storage-note">
+            Saved on this device only. {lastBackupAt ? `Last backup ${dayFormat.format(lastBackupAt)}.` : 'No backup yet.'}
+          </p>
+        </PanelSection>
 
-      <footer>
-        <span>GPS {navigator.geolocation ? 'READY' : 'UNAVAILABLE'}{accuracy ? ` · ±${Math.round(accuracy)}m` : ''}</span>
-        <span>{position[0].toFixed(4)}, {Math.abs(position[1]).toFixed(4)}°W</span>
-      </footer>
-      </>
+        <footer className="panel-footer">
+          <span className={`gps-dot${fix ? (fix.manual ? ' is-manual' : gpsLive ? ' is-live' : ' is-stale') : ''}`} aria-hidden="true" />
+          <div className="gps-text">
+            <strong>{gpsLabel}</strong>
+            {fix ? (
+              <span className="num">{formatLatLon(fix.coords)}</span>
+            ) : (
+              <span className="gps-hint">{navigator.geolocation ? 'Use the locate button to find your boat' : 'GPS isn’t available in this browser'}</span>
+            )}
+          </div>
+          <button type="button" className="btn btn-quiet btn-sm" onClick={startManualPosition} title="Place your boat on the chart by hand">
+            <Icon name="move" size={16} />Set
+          </button>
+        </footer>
+      </div>
     )
   }
 
-  return <main className="app-shell">
-    <aside className="sidebar">
-      {renderUtilityControls(false)}
-    </aside>
-    <button
-      type="button"
-      className={`fab-circle${drawerOpen ? ' active' : ''}`}
-      style={fabPos ? { left: `${fabPos.x}px`, top: `${fabPos.y}px`, right: 'auto', bottom: 'auto' } : undefined}
-      onPointerDown={handleFabPointerDown}
-      onPointerMove={handleFabPointerMove}
-      onPointerUp={handleFabPointerUp}
-      onClick={handleFabClick}
-      aria-label="Open Navigation Utilities"
-      title="Drag to reposition · Tap to open utilities menu"
-    >
-      <span className="fab-mark">⌁</span>
-      <small>MENU</small>
-      <span className={tracking ? 'fab-dot live' : 'fab-dot'}></span>
-    </button>
+  const styleMeta = CHART_STYLES.find((item) => item.id === mapStyle)
+  const draftTitle = draft
+    ? draft.kind === 'destination' ? (draft.id ? 'Edit destination' : 'Where are you going?') : (draft.id ? 'Edit this spot' : 'Mark this water')
+    : ''
+  const draftSourceLabel = draft ? {
+    position: `Your position${fix?.accuracy ? ` · ±${Math.round(fix.accuracy)} m` : ''}`,
+    'manual-position': 'Your position (set by hand)',
+    center: 'Middle of the chart. Pick on chart to place it exactly.',
+    chart: 'Picked on the chart',
+    manual: 'From the coordinates you entered',
+    saved: 'Saved location',
+  }[draft.source] : ''
 
-    {drawerOpen && (
-      <div className="drawer-backdrop" onClick={() => setDrawerOpen(false)}>
-        <aside className="utility-drawer" onClick={(e) => e.stopPropagation()}>
-          {renderUtilityControls(true)}
-        </aside>
-      </div>
-    )}
-
-    <section className="map-area">
-      {/* The rotating map div — zoom controls are NOT inside here so they don't rotate */}
-      <div
-        ref={mapNode}
-        style={{ '--map-rotation': followHeading ? `${-heading}deg` : '0deg' }}
-        className={`${mode || relocatingMarker || markerPlacement ? 'map picking' : 'map'}${followHeading ? ' heading-active' : ''}`}
-      ></div>
-
-      <div className="map-top">
-        <div>
-            <span className="map-label">{mapStyle === 'satellite' ? 'SATELLITE' : mapStyle === 'enc' ? 'NOAA ENC' : 'DEPTH CHART'}</span>
-            <p>{followHeading ? `HEADING ${Math.round(heading)}° · COMPASS FOLLOWING` : mapStyle === 'satellite' ? 'Live marine overview' : mapStyle === 'enc' ? 'Electronic Navigational Chart · official NOAA symbology' : 'NOAA ENC depth soundings · contours · seamarks'}</p>
+  // Everything outside an open modal dialog is inert, so a toast behind one
+  // (an Undo after deleting from the phone sheet) couldn't be reached. The toast
+  // renders inside whichever surface is on top instead.
+  const toastHost = shareLink ? 'share'
+    : pendingImport ? 'import'
+      : pointDialogOpen && draft ? 'point'
+        : menuOpen && isMobile ? 'sheet'
+          : 'chart'
+  const toastRegion = (host) => (
+    <div className="toast-region" role="status" aria-live="polite" aria-atomic="true">
+      {toast && toastHost === host && (
+        <div key={toast.id} className={`toast tone-${toast.tone}`}>
+          <span className="toast-message">{toast.message}</span>
+          {toast.action && (
+            <button type="button" className="toast-action" onClick={() => { toast.action.run(); dismissToast() }}>
+              <Icon name={toast.action.icon || 'undo'} size={16} />{toast.action.label}
+            </button>
+          )}
+          <button type="button" className="toast-close" aria-label="Dismiss" onClick={dismissToast}><Icon name="x" size={16} /></button>
         </div>
-          <button className="map-style-button" onClick={toggleMapStyle}>
-            {mapStyle === 'satellite' ? '◈ Depth chart' :
-             mapStyle === 'nautical' ? '⌘ NOAA ENC' :
-             '▣ Satellite view'}
+      )}
+    </div>
+  )
+
+  return (
+    <main className="app-shell">
+      {!isMobile && <aside className="sidebar" aria-label="Navigation panel">{renderPanel('side')}</aside>}
+
+      <section className={`map-area${picking ? ' is-picking' : ''}`} ref={mapAreaRef} aria-label="Chart">
+        {/* Leaflet owns this element's classes, so React must never change its className. */}
+        <div ref={mapNode} className="map" style={mapRotation ? { transform: `rotate(${-mapRotation}deg)` } : undefined} />
+        <div ref={attributionSlot} className="attribution-slot" />
+
+        <div className="hud-top">
+          {activeDestination && (
+            <div className="hud-card nav-hud">
+              <div className="nav-hud-dest">
+                <Icon name="flag" size={16} />
+                <span className="nav-hud-name">{activeDestination.name}</span>
+                {tracking && activeTrip && <span className="nav-hud-rec"><span className="rec-dot" aria-hidden="true" /><span className="num">{formatClock(now - activeTrip.createdAt)}</span></span>}
+              </div>
+              {fix ? (
+                <dl className="nav-hud-values">
+                  {readout.map((item) => (
+                    <div key={item.label}><dt>{item.label}</dt><dd className="num">{readoutValue(item)}</dd></div>
+                  ))}
+                </dl>
+              ) : (
+                <button type="button" className="link-btn nav-hud-locate" onClick={locate} disabled={locating}>
+                  {locating ? 'Finding your position…' : 'Find your position for distance and ETA'}
+                </button>
+              )}
+            </div>
+          )}
+          {picking && (
+            <div className="mode-bar" role="status">
+              <Icon name="crosshair" size={18} />
+              <span className="mode-text">
+                {picking === 'position'
+                  ? `${tapWord} the chart where your boat is`
+                  : `${tapWord} the chart to place ${draft?.name.trim() ? `“${draft.name.trim()}”` : draft?.kind === 'destination' ? 'the destination' : 'the marker'}`}
+              </span>
+              <button type="button" className="btn btn-quiet btn-sm" onClick={cancelPicking}>Cancel</button>
+            </div>
+          )}
+          {routeBuilder && (
+            <div className="mode-bar is-route" role="status">
+              <Icon name="route" size={18} />
+              <span className="mode-text">
+                {routeBuilder.markerIds.length < 2 ? `${tapWord} the next marker on the chart` : `${plural(routeBuilder.markerIds.length, 'stop')} · ${formatDistance(pathLengthMeters(routeBuilder.markerIds.map((id) => markerById.get(id)?.coords).filter(Boolean)))}`}
+              </span>
+              <button type="button" className="icon-btn sm" aria-label="Remove the last stop" title="Remove the last stop" disabled={routeBuilder.markerIds.length < 2} onClick={() => setRouteBuilder({ markerIds: routeBuilder.markerIds.slice(0, -1) })}><Icon name="undo" size={17} /></button>
+              <button type="button" className="btn btn-primary btn-sm" disabled={routeBuilder.markerIds.length < 2} onClick={finishRoute}>Save route</button>
+              <button type="button" className="icon-btn sm" aria-label="Cancel route" onClick={() => setRouteBuilder(null)}><Icon name="x" size={17} /></button>
+            </div>
+          )}
+        </div>
+
+        <div className="map-controls">
+          <div className="control-group layers-anchor" ref={layersRef}>
+            <button type="button" className="map-btn" aria-label="Chart style and key" aria-expanded={layersOpen} aria-controls="layers-panel" title="Chart style" onClick={() => setLayersOpen((open) => !open)}>
+              <Icon name="layers" />
+            </button>
+            {layersOpen && (
+              <div className="layers-panel" id="layers-panel" role="dialog" aria-label="Chart style and key">
+                <div className="layers-head">
+                  <h2>Chart</h2>
+                  <button type="button" className="icon-btn sm" aria-label="Close chart settings" onClick={() => setLayersOpen(false)}><Icon name="x" size={17} /></button>
+                </div>
+                <Segmented name="chart-style" label="Chart style" value={mapStyle} onChange={changeMapStyle} options={CHART_STYLES.map((item) => ({ value: item.id, label: item.label }))} />
+                <p className="layers-desc">{styleMeta?.description}</p>
+                {mapStyle !== 'satellite' && (
+                  <div className="layers-row">
+                    <span className="layers-label">Soundings</span>
+                    <Segmented name="depth-units" label="Sounding units" size="sm" value={depthUnits} onChange={setDepthUnits} options={[{ value: 'meters', label: 'Meters' }, { value: 'feet', label: 'Feet' }]} />
+                  </div>
+                )}
+                <div className="legend">
+                  <h3 className="subhead">Key</h3>
+                  <ul className="legend-list">
+                    <li><svg className="key-vessel" width="16" height="16" viewBox="0 0 28 28" aria-hidden="true"><polygon points="14,2 23,26 14,20 5,26" fill="#e7fffb" stroke="#001a17" strokeWidth="1.5" /></svg>Your boat</li>
+                    <li><i className="key-line key-trip" />Recorded trip</li>
+                    <li><i className="key-line key-course" />Course to destination</li>
+                    <li><i className="key-line key-route" />Marker route</li>
+                    {mapStyle !== 'satellite' && <li><span className="key-sounding num">14</span>Charted depth, in {depthUnits}</li>}
+                  </ul>
+                </div>
+              </div>
+            )}
+          </div>
+          <div className="control-group">
+            <button type="button" className={`map-btn${followHeading ? ' is-on' : ''}`} aria-pressed={followHeading} aria-label={followHeading ? 'Turn chart north-up' : 'Turn chart with your course'} title={followHeading ? `Course-up${course != null ? ` · COG ${formatBearing(course)}` : ''}` : 'North-up'} onClick={toggleFollowHeading}>
+              <Icon name="compass" style={{ transform: `rotate(${-mapRotation}deg)`, transition: 'transform 240ms' }} />
+            </button>
+            <button type="button" className={`map-btn${fix && followVessel ? ' is-on' : ''}`} aria-label={fix ? 'Center on your boat' : 'Find your position'} title={fix ? 'Center on your boat' : 'Find your position'} onClick={locate}>
+              <Icon name={locating && !fix ? 'loader' : 'locate'} className={locating && !fix ? 'spin' : ''} />
+            </button>
+          </div>
+          <div className="control-group">
+            <button type="button" className="map-btn" aria-label="Zoom in" onClick={() => map.current?.zoomIn()}><Icon name="plus" /></button>
+            <button type="button" className="map-btn" aria-label="Zoom out" onClick={() => map.current?.zoomOut()}><Icon name="minus" /></button>
+          </div>
+        </div>
+
+        <div className="hud-bottom">
+          {selectedMarker && !routeBuilder && (
+            <section className="hud-card context-card" aria-labelledby="selected-marker-title">
+              <div className="cc-head">
+                <TypeBadge type={selectedMarker.type} size={36} />
+                <div className="cc-title">
+                  <h2 id="selected-marker-title">{selectedMarker.name}</h2>
+                  <p>{[selectedMarker.type, selectedMarker.depth ? `${selectedMarker.depth} ft` : null].filter(Boolean).join(' · ')}</p>
+                </div>
+                <button type="button" className="icon-btn sm" aria-label="Close marker details" onClick={() => setSelectedMarkerId(null)}><Icon name="x" size={18} /></button>
+              </div>
+              <p className="cc-meta num">
+                {formatLatLon(selectedMarker.coords)}
+                {fix && <><br />{formatDistance(distanceMeters(fix.coords, selectedMarker.coords))} away · bearing {formatBearing(bearingDegrees(fix.coords, selectedMarker.coords))}T</>}
+              </p>
+              <div className="cc-actions">
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => sendMarker(selectedMarker)} disabled={sharing}><Icon name={sharing ? 'loader' : 'share'} size={16} className={sharing ? 'spin' : ''} />Send</button>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={startRoute}><Icon name="route" size={16} />Create route</button>
+                <button type="button" className="btn btn-quiet btn-sm" onClick={() => editPoint('marker', selectedMarker.id)}><Icon name="edit" size={16} />Edit</button>
+              </div>
+            </section>
+          )}
+          {selectedRoute && !routeBuilder && (
+            <section className="hud-card context-card" aria-labelledby="selected-route-title">
+              <div className="cc-head">
+                <span className="type-badge type-route" style={{ width: 36, height: 36 }}><Icon name="route" size={19} strokeWidth={2} /></span>
+                <div className="cc-title">
+                  <h2 id="selected-route-title">{routeName(selectedRoute)}</h2>
+                  <p>{plural(selectedRoute.markerIds.length, 'stop')} · {formatDistance(pathLengthMeters(selectedRoute.points))}</p>
+                </div>
+                <button type="button" className="icon-btn sm" aria-label="Close route details" onClick={() => setSelectedRouteId(null)}><Icon name="x" size={18} /></button>
+              </div>
+              <div className="cc-actions">
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => sendRoute(selectedRoute)} disabled={sharing}><Icon name={sharing ? 'loader' : 'share'} size={16} className={sharing ? 'spin' : ''} />Send route</button>
+                <button type="button" className="btn btn-danger-quiet btn-sm" onClick={() => deleteRoute(selectedRoute.id)}><Icon name="trash" size={16} />Delete route</button>
+              </div>
+            </section>
+          )}
+          {depthPanelOpen && (
+            <section className="hud-card depth-panel" aria-labelledby="depth-title">
+              <div className="cc-head">
+                <span className="type-badge type-depth" style={{ width: 36, height: 36 }}><Icon name="depth" size={19} strokeWidth={2} /></span>
+                <div className="cc-title">
+                  <h2 id="depth-title">Depth report</h2>
+                  <p>{depthPoints.length ? `${plural(depthPoints.length, 'marker')}, shallowest first` : 'No depths recorded yet'}</p>
+                </div>
+                <button type="button" className="icon-btn sm" aria-label="Close depth report" onClick={() => setDepthPanelOpen(false)}><Icon name="x" size={18} /></button>
+              </div>
+              {depthPoints.length ? (
+                <ul className="depth-bars">
+                  {depthPoints.map((point) => (
+                    <li key={point.id}>
+                      <button type="button" className="depth-row" onClick={() => focusMarker(point.id)}>
+                        <span className="depth-name">{point.name}</span>
+                        <span className="depth-track" aria-hidden="true"><i style={{ width: `${Math.max(6, point.depth / maxDepth * 100)}%` }} /></span>
+                        <span className="depth-value num">{point.depth} ft</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : <p className="empty">Add a depth when you save or edit a marker to build this report.</p>}
+              <p className="fine">Depths are the ones you entered for each marker, not charted soundings.</p>
+            </section>
+          )}
+          {toastRegion('chart')}
+        </div>
+      </section>
+
+      {isMobile && (
+        <nav className="dock" aria-label="Quick actions">
+          <button type="button" className="dock-btn" aria-haspopup="dialog" aria-expanded={menuOpen} onClick={() => setMenuOpen(true)}>
+            <Icon name="menu" size={22} /><span>Menu</span>
           </button>
-          <button
-            type="button"
-            className="map-style-button"
-            disabled={mapStyle === 'satellite'}
-            title={mapStyle === 'satellite' ? 'Switch to Depth chart or NOAA ENC to change sounding units' : undefined}
-            aria-label={mapStyle === 'satellite' ? 'Switch to Depth chart or NOAA ENC to change sounding units' : `Depth units: ${noaaDepthUnits === 'meters' ? 'meters' : 'feet'}`}
-            onClick={() => {
-              if (mapStyle === 'satellite') return
-              const next = noaaDepthUnits === 'meters' ? 'feet' : 'meters'
-            console.log('Units button clicked, next units:', next, 'current mapStyle:', mapStyle)
-            setNoaaDepthUnits(next)
-            // force recreation of ENC/export layers in case the provider cached or did not re-export
-            store('noaaDepthUnits', next)
-            setNotice(`Depth units: ${next}`)
-            // aggressively remove & recreate layers
-            forceRecreateEncLayers()
-            // Aggressive recreate requested; do not reload or switch map style — let layers be rebuilt in-place
-            console.log('Requested ENC layer recreate')
-            setNotice('Refreshing ENC layers…')
-            }}
-          >
-            {noaaDepthUnits === 'meters' ? 'Units: m' : 'Units: ft'}
+          <button type="button" className="dock-btn" onClick={() => openNewPoint('marker')}>
+            <Icon name="pin" size={22} /><span>Add marker</span>
           </button>
-        <button onClick={() => setMode('marker')}>＋ Add spot</button>
-        <button className={followHeading ? 'heading-button active' : 'heading-button'} onClick={toggleHeading}>{followHeading ? '✦ North-up' : '✧ Follow heading'}</button>
-      </div>
-
-      <div className="map-legend">
-        <span><i className="route-key"></i>Saved route{active ? ` to ${active.name}` : 's'}</span>
-        <span><i className="boat-key">▲</i>Your vessel</span>
-      </div>
-
-      {/* Custom zoom controls anchored to map-area, outside the rotating map div */}
-      <div className="custom-zoom-controls">
-        <button id="zoom-in" aria-label="Zoom in" onClick={() => map.current?.zoomIn()}>+</button>
-        <button id="zoom-out" aria-label="Zoom out" onClick={() => map.current?.zoomOut()}>−</button>
-      </div>
-
-      {/* Relocation banner — shown while the user is picking a new position for a marker */}
-      {relocatingMarker && (
-        <div className="relocate-banner">
-          <span>📍 Tap the chart to place the marker</span>
-          <button type="button" onClick={() => { relocatingMarkerRef.current = false; setRelocatingMarker(false) }}>Cancel</button>
-        </div>
+          {tripButton('dock-primary')}
+        </nav>
       )}
 
-      {selectedMarker && !routeBuilder && (
-        <div className="route-start-banner">
-          <span>📍 {selectedMarker.name} selected</span>
-          <button type="button" onClick={startMarkerRoute}>Create route</button>
-          <button type="button" aria-label="Clear selected marker" onClick={() => setSelectedMarker(null)}>×</button>
-        </div>
-      )}
-      {routeBuilder && (
-        <div className="route-builder-banner">
-          <span>↗ Route: {routeBuilder.markerIds.length} marker{routeBuilder.markerIds.length === 1 ? '' : 's'} — click another marker</span>
-          <button type="button" onClick={finishMarkerRoute}>Save route</button>
-          <button type="button" aria-label="Cancel route creation" onClick={() => { routeBuilderRef.current = null; setRouteBuilder(null); setNotice('Route creation cancelled') }}>×</button>
-        </div>
-      )}
-      {selectedMarkerRoute && !routeBuilder && (
-        <div className="route-delete-banner">
-          <span>↗ Marker route selected</span>
-          <button type="button" onClick={() => deleteMarkerRoute(selectedMarkerRoute.id)}>Delete route</button>
-          <button type="button" aria-label="Clear selected route" onClick={() => setSelectedMarkerRoute(null)}>×</button>
-        </div>
-      )}
+      <input ref={fileInput} type="file" accept=".zip,application/zip" onChange={importBackupFile} hidden />
 
-      {/* Sounding key shown when nautical chart is active */}
-        {mapStyle === 'nautical' && (
-        <div className="depth-legend-cmap">
-          <p>CHART LEGEND</p>
-          <div className="sounding-key-row"><span className="sk-num">14</span><span className="sk-label">Depth sounding ({noaaDepthUnits === 'meters' ? 'm' : 'ft'})</span></div>
-          <div className="sounding-key-row"><span className="sk-line"></span><span className="sk-label">Depth contour</span></div>
-          <div className="sounding-key-row"><span className="sk-mark">⬟</span><span className="sk-label">Seamark / buoy</span></div>
-          <p className="sk-note">Numbers are charted depths; zoom in to see more.</p>
-        </div>
+      <Dialog open={menuOpen && isMobile} onClose={() => setMenuOpen(false)} labelledBy="sheet-title" className="sheet">
+        <div className="sheet-handle" aria-hidden="true" />
+        {renderPanel('sheet')}
+        {toastRegion('sheet')}
+      </Dialog>
+
+      <Dialog open={pointDialogOpen && Boolean(draft)} onClose={closeDraft} labelledBy="point-title" className="modal point-dialog">
+        {draft && (
+          <form className="dialog-body" onSubmit={saveDraft} noValidate>
+            <header className="dialog-head">
+              <h2 id="point-title">{draftTitle}</h2>
+              <button type="button" className="icon-btn" aria-label="Close without saving" onClick={closeDraft}><Icon name="x" /></button>
+            </header>
+
+            <div className="field">
+              <label htmlFor="point-name">Name</label>
+              <input
+                id="point-name"
+                data-autofocus={draft.id ? undefined : ''}
+                value={draft.name}
+                onChange={(event) => updateDraft({ name: event.target.value })}
+                placeholder={draft.kind === 'destination' ? 'e.g. North Channel' : 'e.g. Productive reef'}
+                maxLength={80}
+                autoComplete="off"
+                enterKeyHint="done"
+                aria-invalid={Boolean(draft.errors.name)}
+                aria-describedby={draft.errors.name ? 'point-name-error' : undefined}
+              />
+              {draft.errors.name && <p className="field-error" id="point-name-error">{draft.errors.name}</p>}
+            </div>
+
+            {draft.kind === 'marker' && (
+              <div className="field-row">
+                <div className="field">
+                  <label htmlFor="point-type">Type</label>
+                  <select id="point-type" value={draft.type} onChange={(event) => updateDraft({ type: event.target.value })}>
+                    {MARKER_TYPES.map((type) => <option key={type.value} value={type.value}>{type.value}</option>)}
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="point-depth">Depth (ft)</label>
+                  <input
+                    id="point-depth"
+                    inputMode="decimal"
+                    value={draft.depth}
+                    onChange={(event) => updateDraft({ depth: event.target.value })}
+                    placeholder="Optional"
+                    autoComplete="off"
+                    aria-invalid={Boolean(draft.errors.depth)}
+                    aria-describedby={draft.errors.depth ? 'point-depth-error' : undefined}
+                  />
+                </div>
+                {draft.errors.depth && <p className="field-error field-row-error" id="point-depth-error">{draft.errors.depth}</p>}
+              </div>
+            )}
+
+            <fieldset className="field location-field">
+              <legend>Location</legend>
+              <div className="location-summary">
+                <span className={`type-badge ${draft.kind === 'destination' ? 'type-destination' : `type-${markerTypeMeta(draft.type).key}`}`}><Icon name={draft.kind === 'destination' ? 'flag' : markerTypeMeta(draft.type).icon} size={17} strokeWidth={2} /></span>
+                <div>
+                  <span className="num">{formatLatLon(draft.coords)}</span>
+                  <small>{draftSourceLabel}</small>
+                </div>
+              </div>
+              <div className="location-actions">
+                <button type="button" className="btn btn-secondary btn-sm" onClick={pickDraftOnChart}><Icon name="crosshair" size={16} />Pick on chart</button>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={useBoatPositionForDraft} disabled={draft.awaitingFix}>
+                  <Icon name={draft.awaitingFix ? 'loader' : 'locate'} size={16} className={draft.awaitingFix ? 'spin' : ''} />{draft.awaitingFix ? 'Finding…' : 'My position'}
+                </button>
+                <button type="button" className={`btn btn-secondary btn-sm${draft.manualOpen ? ' is-on' : ''}`} aria-expanded={draft.manualOpen} aria-controls="point-coords" onClick={toggleDraftManual}><Icon name="globe" size={16} />Coordinates</button>
+              </div>
+              {draft.manualOpen && (
+                <div id="point-coords" className="coords-entry">
+                  <div className="field-row">
+                    <div className="field">
+                      <label htmlFor="point-lat">Latitude</label>
+                      <input
+                        id="point-lat"
+                        value={draft.latText}
+                        onChange={(event) => updateDraftCoordText('lat', event.target.value, { allowPair: /^insertFrom(Paste|Drop)$/.test(event.nativeEvent?.inputType || '') })}
+                        onBlur={(event) => updateDraftCoordText('lat', event.target.value, { allowPair: true })}
+                        placeholder="27.6448 or 27 38.69 N" autoComplete="off" spellCheck={false} aria-invalid={Boolean(draft.errors.coords)} aria-describedby="point-coords-hint" />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="point-lon">Longitude</label>
+                      <input id="point-lon" value={draft.lonText} onChange={(event) => updateDraftCoordText('lon', event.target.value)} placeholder="-82.5691 or 82 34.15 W" autoComplete="off" spellCheck={false} aria-invalid={Boolean(draft.errors.coords)} aria-describedby="point-coords-hint" />
+                    </div>
+                  </div>
+                  <p className="field-hint" id="point-coords-hint">Decimal degrees or degrees and minutes. Use S and W, or a minus sign, for south and west. You can paste “lat, lon” into Latitude.</p>
+                </div>
+              )}
+              {draft.errors.coords && <p className="field-error">{draft.errors.coords}</p>}
+            </fieldset>
+
+            <footer className="dialog-foot">
+              {draft.id && <button type="button" className="btn btn-danger-quiet" onClick={deleteFromDraft}><Icon name="trash" size={17} />Delete</button>}
+              <button type="button" className="btn btn-quiet" onClick={closeDraft}>Cancel</button>
+              <button type="submit" className="btn btn-primary">{draft.id ? 'Save changes' : draft.kind === 'destination' ? 'Save destination' : 'Save marker'}</button>
+            </footer>
+          </form>
         )}
-        {mapStyle === 'enc' && (
-          <div className="depth-legend-cmap">
-            <p>NOAA Electronic Navigational Chart</p>
-            <div className="sounding-key-row"><span className="sk-num">14</span><span className="sk-label">Charted sounding ({noaaDepthUnits === 'meters' ? 'm' : 'ft'})</span></div>
-            <div className="sounding-key-row"><span className="sk-mark">⚓</span><span className="sk-label">Navigation aid / feature</span></div>
-            <p className="sk-note">Official NOAA Electronic Navigational Chart layers. Zoom in for chart detail.</p>
+        {toastRegion('point')}
+      </Dialog>
+
+      <Dialog open={Boolean(pendingImport)} onClose={() => setPendingImport(null)} labelledBy="import-title" className="modal">
+        {pendingImport && (
+          <div className="dialog-body">
+            <header className="dialog-head">
+              <h2 id="import-title">{pendingImport.source === 'link' ? 'Add these shared points?' : 'Open this backup?'}</h2>
+              <button type="button" className="icon-btn" aria-label="Cancel" onClick={() => setPendingImport(null)}><Icon name="x" /></button>
+            </header>
+            {/* Someone else's link only ever adds. Replacing everything is a restore, so it's offered for backup files only. */}
+            {pendingImport.source === 'link' ? (
+              <p className="dialog-text">
+                This link has <strong>{describeCounts(pendingImport.counts)}</strong>. They’ll be added to your chart, and everything you already have stays.
+              </p>
+            ) : (
+              <>
+                <p className="dialog-text">
+                  This backup has <strong>{describeCounts(pendingImport.counts)}</strong>. This device has {describeCounts(countNavigation({ markers, destinations, trips, markerRoutes }))}.
+                </p>
+                <p className="dialog-text subtle">Adding keeps everything you have. Replacing deletes what’s on this device first.</p>
+              </>
+            )}
+            <footer className="dialog-foot stacked">
+              <button type="button" className="btn btn-primary btn-lg" data-autofocus onClick={() => applyImport(pendingImport, 'merge')}>Add to my chart</button>
+              {pendingImport.source !== 'link' && (
+                <button type="button" className="btn btn-danger-quiet" onClick={() => applyImport(pendingImport, 'replace')}>Replace with this backup</button>
+              )}
+              <button type="button" className="btn btn-quiet" onClick={() => setPendingImport(null)}>Cancel</button>
+            </footer>
           </div>
         )}
+        {toastRegion('import')}
+      </Dialog>
 
-      {showDepthChart && <aside className="depth-panel"><div className="depth-header"><div><p className="eyebrow">REPORTED DEPTHS</p><strong>{depthPoints.length ? `${depthPoints.length} marked locations` : 'No depth reports yet'}</strong></div><button onClick={() => setShowDepthChart(false)}>×</button></div>{depthPoints.length ? <div className="depth-bars">{depthPoints.map((point) => <div className="depth-row" key={point.id}><span className="depth-name">{point.name}</span><div className="depth-track"><i style={{ width: `${Math.max(8, Number(point.depth) / maxDepth * 100)}%` }}></i></div><b>{point.depth} ft</b></div>)}</div> : <p className="depth-empty">Add a marker and enter its depth to build your chart.</p>}<small>Depths are user-reported at each saved marker.</small></aside>}
-    </section>
-
-    {/* New marker / destination modal */}
-    {mode && <div className="modal-backdrop"><form className="modal" onSubmit={(e) => { e.preventDefault(); savePoint() }}><button type="button" className="close" onClick={() => setMode(null)}>×</button><p className="eyebrow">{mode === 'destination' ? 'NEW DESTINATION' : 'NEW MARKER'}</p><h2>{mode === 'destination' ? 'Where are you going?' : 'Mark this water'}</h2><p className="subtle">{draft.coords ? 'Location selected on the chart' : 'Uses your current location unless you choose another mode.'}</p><label>Name<input autoFocus value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder={mode === 'destination' ? 'e.g. North Channel' : 'e.g. Productive reef'} /></label>{mode === 'marker' && <><div className="placement-actions"><button type="button" onClick={() => startMarkerPlacement('current')}>Use my location</button><button type="button" onClick={() => startMarkerPlacement('map')}>Pick on chart</button><button type="button" className={markerPlacement === 'coords' ? 'active' : ''} onClick={() => setMarkerPlacement('coords')}>Enter coordinates</button></div>{markerPlacement === 'coords' && <div className="coordinate-fields"><label>Latitude<input type="number" step="any" value={draft.coords?.[0] ?? ''} onChange={(e) => setDraft({ ...draft, coords: [e.target.value, draft.coords?.[1] ?? ''] })} placeholder="e.g. 27.6448" /></label><label>Longitude<input type="number" step="any" value={draft.coords?.[1] ?? ''} onChange={(e) => setDraft({ ...draft, coords: [draft.coords?.[0] ?? '', e.target.value] })} placeholder="e.g. -82.5691" /></label></div>}<label>Marker type<select value={draft.type} onChange={(e) => setDraft({ ...draft, type: e.target.value })}><option>Fish spot</option><option>Lobster pot</option><option>Hazard</option><option>Anchor point</option></select></label><label>Depth (feet)<input type="number" min="0" value={depth} onChange={(e) => setDepth(e.target.value)} placeholder="Optional" /></label></>}<button className="primary" type="submit">Save {mode === 'destination' ? 'destination' : 'marker'}</button></form></div>}
-
-    {shareUrl && <div className="modal-backdrop"><div className="modal share-modal"><button type="button" className="close" onClick={() => setShareUrl(null)}>×</button><p className="eyebrow">SHARE NAVIGATION MAP</p><h2>Send this link</h2><p className="subtle">Select and copy this link, then paste it into a text message.</p><textarea readOnly value={shareUrl} onFocus={(event) => event.currentTarget.select()} aria-label="Share link" /><button className="primary" type="button" onClick={async () => { try { await navigator.clipboard.writeText(shareUrl); setNotice('Share link copied'); setShareUrl(null) } catch { setNotice('Select the link and copy it manually') } }}>Copy link</button></div></div>}
-
-    {/* Edit existing marker modal */}
-    {editingMarker && !relocatingMarker && (
-      <div className="modal-backdrop">
-        <form className="modal" onSubmit={(e) => { e.preventDefault(); saveMarkerEdit() }}>
-          <button type="button" className="close" onClick={() => setEditingMarker(null)}>×</button>
-          <p className="eyebrow">EDIT MARKER</p>
-          <h2>Edit this spot</h2>
-          <p className="subtle">
-            {editingMarker.coords
-              ? `${Number(editingMarker.coords[0]).toFixed(5)}°, ${Number(editingMarker.coords[1]).toFixed(5)}°`
-              : 'Location unchanged'}
-          </p>
-          <label>Name
-            <input autoFocus value={editingMarker.name} onChange={(e) => setEditingMarker({ ...editingMarker, name: e.target.value })} placeholder="Marker name" />
-          </label>
-          <label>Marker type
-            <select value={editingMarker.type} onChange={(e) => setEditingMarker({ ...editingMarker, type: e.target.value })}>
-              <option>Fish spot</option>
-              <option>Lobster pot</option>
-              <option>Hazard</option>
-              <option>Anchor point</option>
-            </select>
-          </label>
-          <label>Depth (feet)
-            <input type="number" min="0" value={editingMarker.depth} onChange={(e) => setEditingMarker({ ...editingMarker, depth: e.target.value })} placeholder="Optional" />
-          </label>
-          <button type="button" className="relocate-button" onClick={startMarkerRelocation}>
-            📍 Pick new location on chart
-          </button>
-          <button className="primary" type="submit">Save changes</button>
-        </form>
-      </div>
-    )}
-  </main>
+      <Dialog open={Boolean(shareLink)} onClose={() => setShareLink(null)} labelledBy="share-title" className="modal">
+        {shareLink && (
+          <div className="dialog-body">
+            <header className="dialog-head">
+              <h2 id="share-title">Send this link</h2>
+              <button type="button" className="icon-btn" aria-label="Close" onClick={() => setShareLink(null)}><Icon name="x" /></button>
+            </header>
+            <p className="dialog-text">
+              Paste it into a text or email. Opening it adds <strong>{shareLink.summary}</strong> to their chart.
+            </p>
+            {shareLink.notes && <p className="dialog-text subtle">{shareLink.notes}</p>}
+            <textarea className="share-text num" readOnly value={shareLink.url} onFocus={(event) => event.currentTarget.select()} aria-label="Link to send" />
+            <footer className="dialog-foot">
+              {typeof navigator.share === 'function' && (
+                <button type="button" className="btn btn-secondary" onClick={shareFromDialog}><Icon name="share" size={17} />Share…</button>
+              )}
+              <button type="button" className="btn btn-primary" data-autofocus onClick={copyShareUrl}><Icon name="copy" size={17} />Copy link</button>
+            </footer>
+          </div>
+        )}
+        {toastRegion('share')}
+      </Dialog>
+    </main>
+  )
 }
 
-function App() {
-  return <Navigator />
+class ErrorBoundary extends Component {
+  constructor(props) {
+    super(props)
+    this.state = { error: null }
+  }
+
+  static getDerivedStateFromError(error) {
+    return { error }
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children
+    return (
+      <main className="crash">
+        <h1>Helm hit a problem</h1>
+        <p>Your markers, destinations and trips are still saved on this device. Reload to get back to the chart.</p>
+        <button type="button" className="btn btn-primary btn-lg" onClick={() => window.location.reload()}>Reload Helm</button>
+      </main>
+    )
+  }
 }
 
-export default App
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <Navigator />
+    </ErrorBoundary>
+  )
+}
