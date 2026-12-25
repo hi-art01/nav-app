@@ -4,8 +4,8 @@ const EARTH_RADIUS_M = 6371008.8
 const toRad = (deg) => deg * Math.PI / 180
 const toDeg = (rad) => rad * 180 / Math.PI
 
-export const METERS_PER_NM = 1852
-export const MPS_TO_KNOTS = 1.9438445
+const METERS_PER_NM = 1852
+const MPS_TO_KNOTS = 1.9438445
 
 export function isValidCoords(coords) {
   return Array.isArray(coords)
@@ -31,9 +31,15 @@ export function bearingDegrees(a, b) {
   return (toDeg(Math.atan2(y, x)) + 360) % 360
 }
 
+const knownLengths = new WeakMap()
+/** Tracks are replaced, never changed in place, so each array is only measured once. */
 export function pathLengthMeters(points) {
-  let total = 0
-  for (let index = 1; index < points.length; index += 1) total += distanceMeters(points[index - 1], points[index])
+  let total = knownLengths.get(points)
+  if (total === undefined) {
+    total = 0
+    for (let index = 1; index < points.length; index += 1) total += distanceMeters(points[index - 1], points[index])
+    knownLengths.set(points, total)
+  }
   return total
 }
 

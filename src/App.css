@@ -37,9 +37,10 @@
 .map {
   position: absolute;
   inset: 0;
-  transform-origin: 50% 50%;
+  transform: rotate(calc(-1 * var(--chart-turn, 0deg)));
   transition: transform 260ms var(--ease-out);
 }
+.compass { transform: rotate(calc(-1 * var(--chart-turn, 0deg))); transition: transform 260ms var(--ease-out); }
 .map-area.is-picking .leaflet-container,
 .map-area.is-picking .leaflet-interactive { cursor: crosshair; }
 
@@ -284,8 +285,6 @@
   display: inline-grid;
   place-items: center;
   flex: none;
-  width: 32px;
-  height: 32px;
   border-radius: 50%;
   color: #062026;
 }
@@ -370,8 +369,6 @@
   background: var(--overlay);
   box-shadow: var(--shadow-2);
 }
-
-.nav-hud { display: none; }
 
 .mode-bar {
   display: flex;
@@ -481,10 +478,8 @@
   border-radius: 11px;
   background: var(--bg);
 }
-.segmented:disabled { opacity: 0.5; }
 .segment { position: relative; display: flex; flex: 1; }
 .segment input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
-.segmented:disabled .segment input { cursor: not-allowed; }
 .segment span {
   display: grid;
   flex: 1;
@@ -499,7 +494,7 @@
   white-space: nowrap;
   transition: background-color 150ms ease, color 150ms ease;
 }
-.segment:hover input:not(:checked):not(:disabled) + span { background: var(--surface-3); color: var(--text); }
+.segment:hover input:not(:checked) + span { background: var(--surface-3); color: var(--text); }
 .segment input:checked + span { background: var(--accent); color: var(--on-accent); }
 .segment input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 1px; }
 .segmented-sm .segment span { min-height: 32px; padding: 0 12px; }
@@ -611,6 +606,8 @@
 .attribution-slot .leaflet-control-attribution a { color: var(--text-2); }
 
 .leaflet-marker-icon.map-pin { border: 0; background: none; }
+/* Turned back against the chart, so names stay upright on any course. */
+.pin-body { position: relative; display: block; transform: rotate(var(--chart-turn, 0deg)); }
 .map-pin .pin-dot {
   display: grid;
   place-items: center;
@@ -636,23 +633,29 @@
 .leaflet-marker-icon.vessel-pin { border: 0; background: none; filter: drop-shadow(0 2px 3px rgb(0 0 0 / 0.6)); }
 .vessel-pin svg { display: block; transition: transform 420ms var(--ease-out); }
 
-.leaflet-tooltip.pin-label {
+.pin-label {
+  position: absolute;
+  top: 50%;
+  left: calc(100% + 5px);
+  display: none;
+  width: max-content;
   max-width: 200px;
   overflow: hidden;
   padding: 2px 8px;
-  border: 0;
   border-radius: 6px;
   background: rgb(6 21 24 / 0.86);
   color: var(--text);
   box-shadow: 0 1px 3px rgb(0 0 0 / 0.4);
   font: 600 12px/1.45 var(--font-sans);
   text-overflow: ellipsis;
-  visibility: hidden;
+  white-space: nowrap;
+  transform: translateY(-50%);
+  pointer-events: none;
 }
-.leaflet-tooltip.pin-label::before { display: none; }
-.show-labels .leaflet-tooltip.pin-label,
-.leaflet-tooltip.pin-label-destination { visibility: visible; }
-.leaflet-tooltip.pin-label-destination.is-active { color: var(--accent); }
+.show-labels .pin-label,
+.pin-destination .pin-label,
+.map-pin.is-selected .pin-label { display: block; }
+.pin-destination.is-active .pin-label { color: var(--accent); }
 
 /* ── Dialogs and forms ───────────────────────────────────────────────────── */
 
@@ -778,7 +781,7 @@
 @keyframes fade-in { from { opacity: 0; } }
 
 @media (prefers-reduced-motion: reduce) {
-  .map, .vessel-pin svg, .map-pin .pin-dot, .section-toggle .chev { transition: none; }
+  .map, .compass, .vessel-pin svg, .map-pin .pin-dot, .section-toggle .chev { transition: none; }
   .mode-bar, .toast, .context-card, .depth-panel, .layers-panel, .dialog.modal[open], .sheet[open] { animation-name: fade-in; }
   .rec-dot { animation: none; }
 }

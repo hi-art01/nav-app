@@ -17,10 +17,10 @@ export const preloadZipSupport = () => {
   loadZip().catch(() => {})
 }
 
-export const SHARED_MAP_URL = 'https://hi-art01.github.io/nav-app/'
+const SHARED_MAP_URL = 'https://hi-art01.github.io/nav-app/'
 const STORAGE_PREFIX = 'helm:'
 const MAX_NAME_LENGTH = 80
-// A finished trip keeps every point that bends its line by more than this.
+// Stored tracks keep every point that bends their line by more than this.
 const STORED_TRIP_TOLERANCE_M = 2
 // Shared trips are drawn on someone else's chart, so a looser fit is fine.
 const SHARED_TRIP_TOLERANCE_M = 6
@@ -34,6 +34,9 @@ export const MARKER_TYPES = [
   { value: 'Anchor point', key: 'anchor', icon: 'anchor' },
 ]
 export const markerTypeMeta = (type) => MARKER_TYPES.find((item) => item.value === type) || MARKER_TYPES[0]
+
+/** Keeps only the points that shape a track. Running it again changes nothing. */
+export const compactTrack = (points) => simplifyPath(points, STORED_TRIP_TOLERANCE_M)
 
 export const uid = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 
@@ -122,8 +125,7 @@ export function sanitizeNavigation(input) {
     return {
       id: cleanId(trip.id),
       destinationId: String(trip.destinationId),
-      // A trip still recording keeps every point until it ends.
-      points: ended ? simplifyPath(points, STORED_TRIP_TOLERANCE_M) : points,
+      points: compactTrack(points),
       createdAt: cleanTime(trip.createdAt),
       ...(Number.isFinite(trip.updatedAt) ? { updatedAt: trip.updatedAt } : {}),
       ...(ended ? { endedAt: trip.endedAt } : {}),
@@ -159,20 +161,20 @@ export const countNavigation = (data) => ({
   routes: data.markerRoutes.length,
 })
 
+/** "Reef → Wreck → Channel", from the markers a route runs through. */
+export const routeName = (route, markerById) => route.markerIds.map((id) => markerById.get(id)?.name).filter(Boolean).join(' → ') || 'Marker route'
+
+export const plural = (count, noun) => `${count} ${noun}${count === 1 ? '' : 's'}`
+
 export function describeCounts(counts) {
-  const parts = [
-    [counts.markers, 'marker', 'markers'],
-    [counts.destinations, 'destination', 'destinations'],
-    [counts.trips, 'trip', 'trips'],
-    [counts.routes, 'route', 'routes'],
-  ].filter(([count]) => count > 0).map(([count, one, many]) => `${count} ${count === 1 ? one : many}`)
+  const parts = [[counts.markers, 'marker'], [counts.destinations, 'destination'], [counts.trips, 'trip'], [counts.routes, 'route']]
+    .filter(([count]) => count > 0).map(([count, noun]) => plural(count, noun))
   if (!parts.length) return 'nothing'
   if (parts.length === 1) return parts[0]
   return `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`
 }
 
-/** Closes a trip and keeps only the points that shape its line. */
-export const finishTrip = (trip, endedAt = Date.now()) => ({ ...trip, endedAt, points: simplifyPath(trip.points, STORED_TRIP_TOLERANCE_M) })
+export const finishTrip = (trip, endedAt = Date.now()) => ({ ...trip, endedAt, points: compactTrack(trip.points) })
 
 /** Imported trips arrive finished, so a trip shared mid-recording is never offered for resume. */
 function closeOpenTrips(data) {

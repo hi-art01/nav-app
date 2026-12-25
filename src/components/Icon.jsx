@@ -1,12 +1,11 @@
 import { createElement } from 'react'
 import { ICONS } from '../lib/icons.js'
 
-export function Icon({ name, size = 20, strokeWidth = 1.8, className = '', ...rest }) {
-  const parts = ICONS[name]
-  if (!parts) return null
+/** `busy` swaps the icon for a spinner while something is loading. */
+export function Icon({ name, size = 20, strokeWidth = 1.8, className = '', busy = false, ...rest }) {
   return (
     <svg
-      className={`icon ${className}`.trim()}
+      className={`icon ${busy ? 'spin' : ''} ${className}`}
       width={size}
       height={size}
       viewBox="0 0 24 24"
@@ -19,7 +18,7 @@ export function Icon({ name, size = 20, strokeWidth = 1.8, className = '', ...re
       focusable="false"
       {...rest}
     >
-      {parts.map(([tag, attributes], index) => createElement(tag, { key: index, ...attributes }))}
+      {ICONS[busy ? 'loader' : name].map(([tag, attributes], index) => createElement(tag, { key: index, ...attributes }))}
     </svg>
   )
 }

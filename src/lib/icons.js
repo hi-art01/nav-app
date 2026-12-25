@@ -12,7 +12,6 @@ export const ICONS = {
   x: [['path', { d: 'M18 6 6 18M6 6l12 12' }]],
   plus: [['path', { d: 'M12 5v14M5 12h14' }]],
   minus: [['path', { d: 'M5 12h14' }]],
-  check: [['path', { d: 'm5 12.5 4.5 4.5L19 7.5' }]],
   chevronDown: [['path', { d: 'm6 9 6 6 6-6' }]],
   play: [['path', { d: 'M7 4.8v14.4a.8.8 0 0 0 1.2.7l11.5-7.2a.8.8 0 0 0 0-1.4L8.2 4.1a.8.8 0 0 0-1.2.7Z', fill: 'currentColor' }]],
   stop: [['rect', { x: 6, y: 6, width: 12, height: 12, rx: 2, fill: 'currentColor' }]],
@@ -109,7 +108,7 @@ const escapeAttribute = (value) => String(value).replace(/&/g, '&amp;').replace(
 
 /** SVG markup for Leaflet divIcons. Built only from the static table above. */
 export function iconMarkup(name, { size = 18, strokeWidth = 1.8 } = {}) {
-  const parts = ICONS[name] || []
+  const parts = ICONS[name]
   const body = parts.map(([tag, attributes]) => `<${tag} ${Object.entries(attributes).map(([key, value]) => `${key}="${escapeAttribute(value)}"`).join(' ')}/>`).join('')
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${body}</svg>`
 }

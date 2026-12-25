@@ -80,24 +80,25 @@ export function createSatelliteLayer({ onError } = {}) {
 
 // ── Map symbols ─────────────────────────────────────────────────────────────
 
-export function markerIcon(type, { selected = false, inRoute = false } = {}) {
-  const meta = markerTypeMeta(type)
-  return L.divIcon({
-    className: `map-pin pin-${meta.key}${selected ? ' is-selected' : ''}${inRoute ? ' in-route' : ''}`,
-    html: `<span class="pin-dot">${iconMarkup(meta.icon, { size: 16, strokeWidth: 2 })}</span>`,
-    iconSize: [34, 34],
-    iconAnchor: [17, 17],
-  })
+// The name is part of the pin, placed by CSS. Leaflet's own tooltips measure the
+// page once per label, which made a chart with 150 markers slow to open and tap.
+function pinIcon(key, icon, name) {
+  const body = document.createElement('span')
+  body.className = 'pin-body'
+  body.innerHTML = `<span class="pin-dot">${iconMarkup(icon, { size: 16, strokeWidth: 2 })}</span>`
+  const label = document.createElement('span')
+  label.className = 'pin-label'
+  label.textContent = name // never as HTML: names can come from someone else's link
+  body.append(label)
+  return L.divIcon({ className: `map-pin pin-${key}`, html: body, iconSize: [34, 34], iconAnchor: [17, 17] })
 }
 
-export function destinationIcon({ active = false } = {}) {
-  return L.divIcon({
-    className: `map-pin pin-destination${active ? ' is-active' : ''}`,
-    html: `<span class="pin-dot">${iconMarkup('flag', { size: 16, strokeWidth: 2 })}</span>`,
-    iconSize: [34, 34],
-    iconAnchor: [17, 17],
-  })
+export function markerIcon({ type, name }) {
+  const meta = markerTypeMeta(type)
+  return pinIcon(meta.key, meta.icon, name)
 }
+
+export const destinationIcon = ({ name }) => pinIcon('destination', 'flag', name)
 
 export function vesselIcon(heading) {
   return L.divIcon({
@@ -106,11 +107,4 @@ export function vesselIcon(heading) {
     iconSize: [30, 30],
     iconAnchor: [15, 15],
   })
-}
-
-/** A text-only label element, so names from share links never render as HTML. */
-export function textLabel(text) {
-  const element = document.createElement('span')
-  element.textContent = text
-  return element
 }
